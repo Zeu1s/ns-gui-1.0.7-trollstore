@@ -179,13 +179,6 @@ class PostListViewController: UIViewController {
         return button
     }()
 
-    private let sortToggleAnchorView: UIView = {
-        let view = UIView()
-        view.isHidden = true
-        view.translatesAutoresizingMaskIntoConstraints = false
-        return view
-    }()
-
     private let floatingSortToggleContainer: FloatingControlContainerView
 
     let sortToggleButton = PostListSortToggleButton()
@@ -306,9 +299,10 @@ class PostListViewController: UIViewController {
     }
 
     /// 从其它主功能区返回首页时刷新用户停留的板块，不改写当前板块选择。
+    /// 静默刷新带 TTL：刚看过就切回来不重复全量拉取（双击仍强制刷新）。
     func refreshSelectedCategoryAfterTabReturn() {
         guard isViewLoaded, categories.contains(selectedCategory) else { return }
-        pageContainerViewController.refreshFirstPageKeepingContent(for: selectedCategory)
+        pageContainerViewController.refreshFirstPageIfStale(for: selectedCategory)
     }
 
     func replayStreamAppearanceIfNeeded() {
@@ -506,7 +500,7 @@ class PostListViewController: UIViewController {
         }
         selectedCategory = category
         applySelectedCategory(category, syncPage: true, pageAnimated: false)
-        pageContainerViewController.refreshFirstPageKeepingContent(for: category)
+        pageContainerViewController.refreshFirstPageIfStale(for: category)
         pageContainerViewController.scrollToTop(for: category, animated: false)
         renderSortMode(pageContainerViewController.sortMode(for: category))
         presenter.didSelectCategory(category)

@@ -11,7 +11,10 @@ enum DetailThumbnailBuilder {
     static func makeBoundedThumbnail(from image: UIImage, maxBytes: Int) -> DetailThumbnailResult {
         let byteLimit = max(maxBytes, 1)
         var workingImage = image
-        var lastData = image.jpegData(compressionQuality: DetailImageLimits.thumbnailMinimumQuality) ?? DetailImageFallback.pngData
+        // 不预编码：此前先无条件按最低质量编码一次，循环里成功时
+        // 还要再编码一次，等于成功路径白编一遍。lastData 只记录
+        // 循环中最近一次编码结果（质量递减，最后一次即最低质量）。
+        var lastData: Data?
         var lastQuality = DetailImageLimits.thumbnailMinimumQuality
 
         for _ in 0 ..< 8 {
@@ -37,7 +40,7 @@ enum DetailThumbnailBuilder {
                 break
             }
 
-            let ratio = sqrt(CGFloat(byteLimit) / CGFloat(max(lastData.count, 1)))
+            let ratio = sqrt(CGFloat(byteLimit) / CGFloat(max(lastData?.count ?? 1, 1)))
             let resizeRatio = min(max(ratio * 0.9, 0.5), 0.85)
             guard let resizedImage = resizedImage(workingImage, scale: resizeRatio) else {
                 break
@@ -49,7 +52,7 @@ enum DetailThumbnailBuilder {
             cacheData: nil,
             image: workingImage,
             quality: lastQuality,
-            byteCount: lastData.count
+            byteCount: lastData?.count ?? 0
         )
     }
 

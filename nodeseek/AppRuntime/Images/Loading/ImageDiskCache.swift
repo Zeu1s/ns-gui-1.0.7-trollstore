@@ -49,6 +49,11 @@ final class ImageDiskCache {
         return total
     }
 
+    /// 删除单个条目（坏数据/解码失败时清理）。文件不存在时静默成功。
+    func remove(for url: URL) {
+        try? FileManager.default.removeItem(at: cacheURL(for: url))
+    }
+
     func clear() throws {
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         try FileManager.default.removeItem(at: directory)

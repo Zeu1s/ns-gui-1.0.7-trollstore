@@ -30,6 +30,9 @@ final class UserDiscussionsViewController: UIViewController {
     private var isRefreshing = false
     private var isLoadingMore = false
     private var lastBatchFetchRequestedCount: Int?
+    /// 加载代次：刷新（首屏重拉）时递增，作废在途的加载更多，
+    /// 慢响应回来验代次不一致就丢弃，避免旧分页拼到新列表上。
+    private var loadGeneration = 0
     private var shouldStreamContentAppearance = false
     private var allowsEditing = false
     private var currentAccount: AccountResponse?
@@ -100,6 +103,8 @@ final class UserDiscussionsViewController: UIViewController {
 
     private func loadFirstPage() {
         guard !isLoadingFirstPage else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoadingFirstPage = true
         isRefreshing = false
         isLoadingMore = false
@@ -113,11 +118,13 @@ final class UserDiscussionsViewController: UIViewController {
             do {
                 let uid = try await resolveUID()
                 let loaded = try await client.loadDiscussions(uid: uid, page: 1)
+                guard generation == loadGeneration else { return }
                 self.uid = uid
                 self.currentAccount = await self.currentAccountStore.snapshot()?.account
                 self.allowsEditing = self.currentAccount?.nodeSeekUID == uid
                 finishFirstPage(records: loaded)
             } catch {
+                guard generation == loadGeneration else { return }
                 showFirstPageError(error.localizedDescription)
             }
         }
@@ -129,12 +136,16 @@ final class UserDiscussionsViewController: UIViewController {
         isLoadingMore = true
         footerView.startAnimating()
         let page = nextPage
+        let generation = loadGeneration
         Task { [weak self] in
             guard let self else { return }
             do {
                 let loaded = try await client.loadDiscussions(uid: uid, page: page)
+                // 已被刷新作废：不碰新一代的标志位与页脚，直接丢弃。
+                guard generation == loadGeneration else { return }
                 finishLoadMore(records: loaded, page: page)
             } catch {
+                guard generation == loadGeneration else { return }
                 isLoadingMore = false
                 footerView.stopAnimating()
             }
@@ -242,22 +253,6 @@ final class UserDiscussionsViewController: UIViewController {
             return
         }
         onSelectPost?(postSummary(for: record), 1, nil)
-    }
-
-    private func openProfile(userID: Int?) {
-        guard let userID, userID > 0 else { return }
-        navigationController?.pushViewController(ProfileTabViewController(userID: userID), animated: true)
-    }
-
-    private func openLatestReply(for record: UserDiscussionRecord) {
-        navigationController?.pushViewController(
-            PostDetailRouter.createModule(
-                post: postSummary(for: record),
-                page: 1,
-                opensLatestComment: true
-            ),
-            animated: true
-        )
     }
 
 

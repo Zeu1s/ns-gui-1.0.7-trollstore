@@ -36,18 +36,20 @@ final class FormattingTextView: UITextView {
     private var wasEditableBeforePreview = true
     private var wasKeyboardOpenBeforePreview = false
 
-    private lazy var previewWebView: WKWebView = {
-        let webView = WKWebView()
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        webView.isHidden = true
-        return webView
-    }()
+    /// 预览 WebView 延后到首次进入预览时才创建：编辑器在发帖、回复、
+    /// 私信等页面一出现就建好，绝大多数会话根本不点预览，
+    /// 没必要让每个编辑器都常驻一个 WebView 及其进程开销。
+    /// nil 表示还没预览过；创建后保留复用，不反复建拆。
+    private var previewWebView: WKWebView?
 
     /// 预览层是盖在 UITextView **自己身上**的，而预览页的 `body` 背景是透明的
     /// （为了让深浅色跟着系统走）。只要这一层不填实底，底下的 Markdown 源码
     /// 就会从缝隙里透上来，和渲染结果逐行错位叠在一起 —— 真机反馈的
     /// "编辑区使用预览出现显示混乱"就是这个。
     private func syncPreviewBackdrop() {
+        // 还没创建预览层时无事可做；首次创建时会再同步一次，
+        // 那时 backgroundColor 已是外层设定的最终值。
+        guard let previewWebView else { return }
         let backdrop = backgroundColor ?? .systemBackground
         previewWebView.isOpaque = true
         previewWebView.backgroundColor = backdrop
@@ -63,26 +65,37 @@ final class FormattingTextView: UITextView {
 
     override init(frame: CGRect, textContainer: NSTextContainer?) {
         super.init(frame: frame, textContainer: textContainer)
-        installPreviewOverlay()
         configureFormattingMenu()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
-        installPreviewOverlay()
         configureFormattingMenu()
     }
 
+    /// 首次进入预览时才创建并安装预览层，之后复用同一实例。
     /// 预览层贴在 `frameLayoutGuide`（跟随可见区域，不跟随正文滚动），
     /// 所以它始终正好盖住编辑区这一块，不需要外层控制器配合。
-    private func installPreviewOverlay() {
-        addSubview(previewWebView)
+    /// 创建时一并同步底色，主题注入（预览文档的深浅色样式）在
+    /// 调用方紧接着的 loadHTMLString 里完成，与原来 init 时建好等价。
+    @discardableResult
+    private func ensurePreviewWebView() -> WKWebView {
+        if let previewWebView {
+            return previewWebView
+        }
+        let webView = WKWebView()
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.isHidden = true
+        previewWebView = webView
+        addSubview(webView)
         NSLayoutConstraint.activate([
-            previewWebView.topAnchor.constraint(equalTo: frameLayoutGuide.topAnchor),
-            previewWebView.bottomAnchor.constraint(equalTo: frameLayoutGuide.bottomAnchor),
-            previewWebView.leadingAnchor.constraint(equalTo: frameLayoutGuide.leadingAnchor),
-            previewWebView.trailingAnchor.constraint(equalTo: frameLayoutGuide.trailingAnchor)
+            webView.topAnchor.constraint(equalTo: frameLayoutGuide.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: frameLayoutGuide.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: frameLayoutGuide.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: frameLayoutGuide.trailingAnchor)
         ])
+        syncPreviewBackdrop()
+        return webView
     }
 
     /// 供外层编辑器添加图片等业务入口。
@@ -579,6 +592,9 @@ final class FormattingTextView: UITextView {
             wasEditableBeforePreview = isEditable
             wasKeyboardOpenBeforePreview = isFirstResponder
             resignFirstResponder()
+            // 首次预览在这里建好预览层（布局与底色在 ensure 内完成），
+            // 再同步一次底色覆盖背景色在两次预览之间被改过的情况。
+            let previewWebView: WKWebView = ensurePreviewWebView()
             syncPreviewBackdrop()
             previewWebView.loadHTMLString(
                 ComposerMarkdownHTML.previewDocument(
@@ -592,7 +608,8 @@ final class FormattingTextView: UITextView {
         // 预览时正文既不该编辑也不该滚，否则手势会和预览页的滚动打架。
         isEditable = on ? false : wasEditableBeforePreview
         isScrollEnabled = on == false
-        previewWebView.isHidden = on == false
+        // 关闭预览时预览层必然已创建（打开时建的）；可选链只是兜底。
+        previewWebView?.isHidden = on == false
         if on == false, wasKeyboardOpenBeforePreview {
             becomeFirstResponder()
         }

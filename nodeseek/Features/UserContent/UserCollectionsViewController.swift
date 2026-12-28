@@ -30,6 +30,9 @@ final class UserCollectionsViewController: UIViewController {
     private var isCurrentUsersCollection = false
     private var removalInProgressPostID: Int?
     private var lastBatchFetchRequestedCount: Int?
+    /// 加载代次：刷新（首屏重拉）时递增，作废在途的加载更多，
+    /// 慢响应回来验代次不一致就丢弃，避免旧分页拼到新列表上。
+    private var loadGeneration = 0
     private var shouldStreamContentAppearance = false
     private let skeletonRowCount = 9
     /// 已经在补元数据的行，避免同一行被 willDisplay 反复触发。
@@ -105,6 +108,8 @@ final class UserCollectionsViewController: UIViewController {
 
     private func loadFirstPage() {
         guard !isLoadingFirstPage else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoadingFirstPage = true
         hasMorePages = true
         nextPage = 2
@@ -116,11 +121,13 @@ final class UserCollectionsViewController: UIViewController {
             do {
                 let uid = try await resolveUID()
                 let loaded = try await client.loadCollections(page: 1, uid: uid)
+                guard generation == loadGeneration else { return }
                 self.uid = uid
                 let currentUserID = await currentAccountStore.snapshot()?.account.nodeSeekUID
                 isCurrentUsersCollection = currentUserID == uid
                 finishFirstPage(records: loaded)
             } catch {
+                guard generation == loadGeneration else { return }
                 showFirstPageError(error.localizedDescription)
             }
         }
@@ -132,12 +139,16 @@ final class UserCollectionsViewController: UIViewController {
         isLoadingMore = true
         footerView.startAnimating()
         let page = nextPage
+        let generation = loadGeneration
         Task { [weak self] in
             guard let self else { return }
             do {
                 let loaded = try await client.loadCollections(page: page, uid: uid)
+                // 已被刷新作废：不碰新一代的标志位与页脚，直接丢弃。
+                guard generation == loadGeneration else { return }
                 finishLoadMore(records: loaded, page: page)
             } catch {
+                guard generation == loadGeneration else { return }
                 isLoadingMore = false
                 footerView.stopAnimating()
             }

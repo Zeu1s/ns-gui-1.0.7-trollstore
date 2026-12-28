@@ -28,6 +28,10 @@ final class PostTextureListHostPresenter: PostTextureListHostPresenterProtocol {
     /// 否则失败→恢复→再失败会自持成每 0.3 秒一次的循环。
     private var firstPageLoadFailed = false
     private var temporaryFailureRetryWorkItem: DispatchWorkItem?
+    /// 最近一次首屏成功加载时刻；切板块/切回首页的静默刷新据此做 TTL 节流，
+    /// 下拉与双击走强制刷新入口，不受影响。
+    private var lastFirstPageLoadedAt: Date?
+    private static let silentRefreshTTL: TimeInterval = 45
 
     init(
         category: PostListCategoryItem,
@@ -83,6 +87,16 @@ final class PostTextureListHostPresenter: PostTextureListHostPresenterProtocol {
         guard firstPageLoadFailed == false else { return }
         loadFirstPageIfNeeded()
     }
+    /// 静默刷新入口（切板块、切回首页）：TTL 内已有新鲜首屏就不再发请求，
+    /// 避免来回切 tab 时每个板块都全量重拉。强制刷新不要走这里。
+    func refreshFirstPageIfStale() {
+        if hasLoadedFirstPage, let lastFirstPageLoadedAt,
+           Date().timeIntervalSince(lastFirstPageLoadedAt) < Self.silentRefreshTTL {
+            return
+        }
+        refreshFirstPageKeepingContent()
+    }
+
     func refreshFirstPageKeepingContent() {
         guard hasLoadedFirstPage else {
             loadFirstPageIfNeeded()
@@ -145,6 +159,7 @@ extension PostTextureListHostPresenter: PostTextureListHostInteractorOutput {
         hasMorePages = !posts.isEmpty
         nextPage = 2
         hasLoadedFirstPage = true
+        lastFirstPageLoadedAt = Date()
         isLoadingFirstPage = false
         isRefreshing = false
         isLoadingMore = false
@@ -243,6 +258,7 @@ private extension PostTextureListHostPresenter {
         nextPage = 2
         hasMorePages = true
         hasLoadedFirstPage = false
+        lastFirstPageLoadedAt = nil
         isRefreshing = false
         isLoadingMore = false
         pendingFirstPageRefresh = false

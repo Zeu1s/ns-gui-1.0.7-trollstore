@@ -9,37 +9,9 @@ import Foundation
 import UIKit
 
 enum DetailImagePayloadFactory {
-    static func decodedPayload(
-        resolvedURL: URL,
-        data: Data,
-        mimeType: String?
-    ) -> DetailDecodedImagePayload {
-        let image = ImageRenderer.image(data: data, mimeType: mimeType)
-
-        guard let image else {
-            AppLog.error(.image, "attachment 图片解码失败，使用兜底图 url=\(resolvedURL.absoluteString), bytes=\(data.count), mime=\(mimeType ?? "unknown")")
-            return DetailImageFallback.decodedPayload
-        }
-
-        let imageSize = image.size
-        guard isValidImageSize(imageSize) else {
-            AppLog.error(.image, "attachment 图片尺寸异常，使用兜底图 url=\(resolvedURL.absoluteString), size=\(NSCoder.string(for: imageSize)), bytes=\(data.count), mime=\(mimeType ?? "unknown")")
-            return DetailImageFallback.decodedPayload
-        }
-
-        if let mimeType, mimeType.lowercased().hasPrefix("image/") == false {
-            AppLog.warning(.image, "attachment MIME非image但已解码成功，继续展示 url=\(resolvedURL.absoluteString), mime=\(mimeType)")
-        }
-
-        AppLog.debug(.image, "attachment 下载并校验通过 url=\(resolvedURL.absoluteString), size=\(NSCoder.string(for: imageSize)), bytes=\(data.count), mime=\(mimeType ?? "unknown")")
-        return DetailDecodedImagePayload(
-            data: data,
-            mimeType: mimeType,
-            image: image,
-            isFallback: false
-        )
-    }
-
+    /// 只校验像素尺寸、不做全尺寸解码：展示图由调用方按目标宽度
+    /// 一次降采样解码，避免「全尺寸解码 + 再降采样」的双解码，
+    /// 也避免内存缓存同时存原始 data 和全尺寸图。
     static func originalDataPayload(
         resolvedURL: URL,
         data: Data,
@@ -54,6 +26,10 @@ enum DetailImagePayloadFactory {
         guard isValidImageSize(imageSize) else {
             AppLog.error(.image, "attachment 图片尺寸异常，使用兜底图 url=\(resolvedURL.absoluteString), size=\(NSCoder.string(for: imageSize)), bytes=\(data.count), mime=\(mimeType ?? "unknown")")
             return DetailImageFallback.originalDataPayload(source: source)
+        }
+
+        if let mimeType, mimeType.lowercased().hasPrefix("image/") == false {
+            AppLog.warning(.image, "attachment MIME非image但已校验通过，继续展示 url=\(resolvedURL.absoluteString), mime=\(mimeType)")
         }
 
         return DetailOriginalDataPayload(

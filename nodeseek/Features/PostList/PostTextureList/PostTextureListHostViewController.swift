@@ -71,6 +71,10 @@ final class PostTextureListHostViewController: UIViewController {
         presenter.refreshFirstPageKeepingContent()
     }
 
+    func refreshFirstPageIfStale() {
+        presenter.refreshFirstPageIfStale()
+    }
+
     func scrollToTop(animated: Bool) {
         loadViewIfNeeded()
         listView.scrollToTop(animated: animated)

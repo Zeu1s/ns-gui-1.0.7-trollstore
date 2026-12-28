@@ -4,7 +4,6 @@
 //
 
 import UIKit
-import Kanna
 
 struct FansListEntry: Equatable {
     let userID: Int?
@@ -21,7 +20,6 @@ final class FansListViewController: UIViewController {
         case follows
 
         var title: String { self == .fans ? "粉丝" : "关注" }
-        var hashRoute: String { self == .fans ? "#/fans" : "#/follows" }
     }
 
     private var kind: ListKind
@@ -36,6 +34,9 @@ final class FansListViewController: UIViewController {
 
     private var entries: [FansListEntry] = []
     private var displayMode: DisplayMode = .loading
+    /// 加载代次：切换粉丝/关注或下拉刷新时递增，慢响应回来验代次，
+    /// 不一致就丢弃，避免旧 tab 的结果覆盖新 tab。
+    private var loadGeneration = 0
 
     private enum DisplayMode {
         case content
@@ -121,23 +122,27 @@ final class FansListViewController: UIViewController {
     }
 
     private func reload() {
+        loadGeneration += 1
+        let generation = loadGeneration
+        let requestedKind = kind
         displayMode = entries.isEmpty ? .loading : .content
         applyDisplayState()
         Task { [weak self] in
             guard let self else { return }
             let loaded = await Self.fetchEntries(
-                kind: self.kind,
+                kind: requestedKind,
                 uid: self.uid,
                 isSelfProfile: self.isSelfProfile
             )
-            guard self.isViewLoaded else { return }
+            // 已切到另一 tab 或又刷新了一次：旧结果直接丢弃，不覆盖新列表。
+            guard generation == self.loadGeneration, self.isViewLoaded else { return }
             self.entries = loaded
             self.refreshControl.endRefreshing()
             if loaded.isEmpty && self.entries.isEmpty == false {
                 self.displayMode = .content
             } else if loaded.isEmpty {
                 self.displayMode = .error
-                self.errorLabel.text = "暂无\(self.kind.title)（或页面渲染失败，下拉重试）"
+                self.errorLabel.text = "暂无\(requestedKind.title)（或页面渲染失败，下拉重试）"
             } else {
                 self.displayMode = .content
             }
@@ -205,10 +210,6 @@ final class FansListViewController: UIViewController {
         }
     }
 
-    private static func parseEntries(html: String, kind: ListKind) -> [FansListEntry] {
-        FansListHTMLParser.parse(html: html, kindKeyword: kind == .fans ? "粉丝" : "关注")
-    }
-
     private func applyDisplayState() {
         switch displayMode {
         case .content:
@@ -269,66 +270,5 @@ extension FansListViewController: UITableViewDataSource, UITableViewDelegate {
             ProfileTabViewController(userID: userID),
             animated: true
         )
-    }
-}
-
-/// 空间页 HTML 的成员列表容错解析。
-enum FansListHTMLParser {
-    static func parse(html: String, kindKeyword: String) -> [FansListEntry] {
-        guard let document = try? HTML(html: html, encoding: .utf8) else {
-            return []
-        }
-        var entries: [FansListEntry] = []
-        let seenIDs = NSMutableSet()
-
-        // 空间页成员卡：优先在 hash 面板渲染容器内找（class 含 fans/follow），
-        // 再放宽到 member 容器，最后才全页。
-        var anchors = document.xpath("//*[contains(@class,'fans') or contains(@class,'follow')]//a[contains(@href,'/space/')]")
-        if anchors.count == 0 {
-            anchors = document.xpath("//*[contains(@class,'member')]//a[contains(@href,'/space/')]")
-        }
-        if anchors.count == 0 {
-            anchors = document.xpath("//a[contains(@href,'/space/')]")
-        }
-        for anchor in anchors {
-            let href = anchor["href"] ?? ""
-            guard let userID = Self.userID(fromHref: href), userID > 0 else { continue }
-            if seenIDs.contains(userID) { continue }
-            let card = anchor.parent ?? anchor
-            let name = Self.name(fromCard: card, anchor: anchor)
-            guard name.isEmpty == false else { continue }
-            let avatarHref = Self.avatarHref(fromCard: card)
-            seenIDs.add(userID)
-            let avatarURL = URL(string: avatarHref, relativeTo: NodeSeekSite.baseURL)?.absoluteURL
-            entries.append(FansListEntry(
-                userID: userID,
-                name: name,
-                avatarURL: avatarURL,
-                metaText: nil
-            ))
-        }
-        return entries
-    }
-
-    private static func name(fromCard card: XMLElement, anchor: XMLElement) -> String {
-        if let alt = card.xpath(".//img/@alt").first?.text {
-            return alt.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let title = card.xpath(".//img/@title").first?.text {
-            return title.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let anchorText = anchor.text ?? ""
-        return anchorText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func avatarHref(fromCard card: XMLElement) -> String {
-        card.xpath(".//img/@src").first?.text ?? ""
-    }
-
-    private static func userID(fromHref href: String) -> Int? {
-        let components = href.split(separator: "/")
-        guard let spaceIndex = components.firstIndex(of: "space"),
-              spaceIndex + 1 < components.count else { return nil }
-        return Int(components[spaceIndex + 1])
     }
 }

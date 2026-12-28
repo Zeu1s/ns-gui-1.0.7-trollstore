@@ -6,7 +6,14 @@
 //
 
 import CoreGraphics
+import Foundation
 import UIKit
+
+/// 回调约定与 DetailImageLoader 一致：一律后台异步回调，
+/// 连 URL 缺失的立即失败也不在调用线程同步回调。
+private func completeAsynchronously(_ completion: @escaping () -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async(execute: completion)
+}
 
 struct DetailInlineImageRequest {
     let url: URL?
@@ -17,7 +24,7 @@ struct DetailInlineImageRequest {
     /// 加载正文 inline 图片，只返回最终展示用 UIImage。
     func load(_ completion: @escaping (UIImage?) -> Void) {
         guard let url else {
-            completion(nil)
+            completeAsynchronously { completion(nil) }
             return
         }
 
@@ -33,7 +40,9 @@ struct DetailInlineImageRequest {
     /// 加载正文 inline 图片结果，保留 report-like SVG 等类型信息。
     func loadResult(_ completion: @escaping (DetailInlineImageResult) -> Void) {
         guard let url else {
-            completion(DetailInlineImageResult(image: nil, resolvedKind: nil))
+            completeAsynchronously {
+                completion(DetailInlineImageResult(image: nil, resolvedKind: nil))
+            }
             return
         }
 
@@ -53,7 +62,7 @@ struct DetailPreviewImageRequest {
     /// 加载预览用 UIImage；URL 缺失时返回 nil。
     func load(_ completion: @escaping (UIImage?) -> Void) {
         guard let url else {
-            completion(nil)
+            completeAsynchronously { completion(nil) }
             return
         }
 
@@ -69,7 +78,7 @@ struct DetailOriginalPayloadRequest {
         _ completion: @escaping (Result<DetailOriginalFilePayload, DetailOriginalFileError>) -> Void
     ) {
         guard let url else {
-            completion(.failure(.unavailable))
+            completeAsynchronously { completion(.failure(.unavailable)) }
             return
         }
 

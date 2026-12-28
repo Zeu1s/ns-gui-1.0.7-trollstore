@@ -57,7 +57,13 @@ final class PrivateMessageWebViewController: BaseWebViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        webView.configuration.userContentController.add(self, name: "nodeSeekUploadImage")
+        // 不能直接 add(self)：userContentController 强引用 handler，
+        // 会与本控制器持有的 webView 形成循环、永不释放。
+        // 弱引用包装转发消息，deinit 才能执行并移除 handler。
+        webView.configuration.userContentController.add(
+            WeakWKScriptMessageHandler(delegate: self),
+            name: "nodeSeekUploadImage"
+        )
     }
 
     override func configureNavigationItems() {

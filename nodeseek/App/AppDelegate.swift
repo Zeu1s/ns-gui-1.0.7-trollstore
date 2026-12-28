@@ -5,6 +5,7 @@
 //  Created by mist on 2026/4/27.
 //
 
+import Kingfisher
 import UIKit
 import WebKit
 
@@ -12,6 +13,7 @@ import WebKit
 class AppDelegate: UIResponder, UIApplicationDelegate {
 
     private var keyWindowObserver: NSObjectProtocol?
+    private var memoryWarningObserver: NSObjectProtocol?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         AppLog.installUncaughtExceptionHandler()
@@ -45,11 +47,29 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             guard let window = notification.object as? UIWindow else { return }
             NodeSeekTouchIntentFilter.shared.install(on: window)
         }
+        configureImageCaches()
         return true
     }
 
     func applicationWillTerminate(_ application: UIApplication) {
         AppRuntimeMonitor.shared.applicationWillTerminate()
+    }
+
+    /// 图片缓存上限与内存警告清理。
+    /// Kingfisher 磁盘缓存此前无上限（默认 0 表示不限制），长期只涨不跌；
+    /// 设 300MB 后由 Kingfisher 按其淘汰策略回收。
+    /// 内存警告时统一清自研详情图内存缓存与 Kingfisher 内存缓存，
+    /// 磁盘缓存保留，图片可从磁盘快速恢复。
+    private func configureImageCaches() {
+        ImageCache.default.diskStorage.config.sizeLimit = UInt(300 * 1024 * 1024)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            DetailImageLoader.shared.clearMemoryCache()
+            ImageCache.default.clearMemoryCache()
+        }
     }
 
     // MARK: UISceneSession Lifecycle

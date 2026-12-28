@@ -15,7 +15,13 @@ final class ProfileReadmeCell: UITableViewCell, WKNavigationDelegate, WKUIDelega
 
     private lazy var readmeWebView: WKWebView = {
         let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(self, name: Self.messageHandlerName)
+        // 不能直接 add(self)：userContentController 强引用 handler，
+        // 会与 Cell 持有的 readmeWebView 形成循环、永不释放。
+        // 弱引用包装转发高度消息，deinit 才能执行并移除 handler。
+        configuration.userContentController.add(
+            WeakWKScriptMessageHandler(delegate: self),
+            name: Self.messageHandlerName
+        )
         return WKWebView(frame: .zero, configuration: configuration)
     }()
     private let emptyStateLabel = UILabel()

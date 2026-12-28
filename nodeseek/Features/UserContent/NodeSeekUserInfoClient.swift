@@ -145,7 +145,7 @@ final class NodeSeekUserInfoClient: NodeSeekUserInfoLoading {
     private let cookiePreparer: @Sendable () async -> Void
 
     init(
-        session: URLSession = .shared,
+        session: URLSession = NodeSeekHTTPSession.shared,
         baseURL: URL = NodeSeekSite.baseURL,
         cookiePreparer: @escaping @Sendable () async -> Void = {
             await NodeSeekUserInfoClient.prepareDefaultHTTPLoad()

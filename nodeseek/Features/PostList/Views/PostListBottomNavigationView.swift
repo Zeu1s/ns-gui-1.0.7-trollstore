@@ -106,10 +106,6 @@ final class PostListBottomNavigationView: UIView {
     // 双击判定窗口：过长会让连续两次点击的第一次显得“不灵敏”。
     private static let doubleTapInterval: TimeInterval = 0.28
 
-    func setUnreadMessagesVisible(_ isVisible: Bool) {
-        setUnreadMessageCount(isVisible ? 1 : 0)
-    }
-
     func refreshDisplayScale() {
         layer.cornerRadius = 0
         selectionPillView.layer.cornerRadius = selectionPillHeight / 2

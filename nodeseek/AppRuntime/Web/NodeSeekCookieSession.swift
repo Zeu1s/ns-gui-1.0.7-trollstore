@@ -62,6 +62,11 @@ final class NodeSeekCookieSession: NodeSeekCookieSessionManaging {
         // 这条路是"WebView 刚拿到新 cookie"（登录、过质询、页面动作回抓），
         // 必须无条件落到 URLSession，否则表现为登录了却仍是未登录。
         await bridge.syncWebViewCookiesToURLSession(throttled: false)
+        // 刚做完全量同步，随后窗口内的节流型同步没必要再导出一遍。
+        // 只有全局存储实例才能更新全局窗口，自定义存储不参与。
+        if allowsSyncThrottle {
+            bridge.markGlobalSyncCompleted()
+        }
     }
 
     func prepareHTTPLoad() async {

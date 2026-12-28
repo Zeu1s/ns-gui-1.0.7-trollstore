@@ -111,6 +111,9 @@ private final class NodeSeekNotificationDiskCache {
     private let keyPrefix = "com.nodeseek.notification.content-cache.v1"
     private let maximumAge: TimeInterval = 86_400
     private let maximumRecordsPerTab = 100
+    /// 落盘串行队列：decode 合并、encode、写 UserDefaults 全在这里做，
+    /// 不占主线程；串行保证多份列表的写入顺序与调用顺序一致。
+    private let queue = DispatchQueue(label: "com.nodeseek.notification.disk-cache", qos: .utility)
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -129,54 +132,57 @@ private final class NodeSeekNotificationDiskCache {
         )
     }
 
-    func store(records: [NodeSeekNotificationRecord], for tab: NodeSeekNotificationTab, ownerID: Int) {
-        guard tab == .atMe || tab == .reply else { return }
-        var snapshot = decodedSnapshot(for: ownerID)
-        if let cachedSnapshot = snapshot, Date().timeIntervalSince(cachedSnapshot.savedAt) > maximumAge {
-            defaults.removeObject(forKey: key(for: ownerID))
-            snapshot = nil
-        }
-        var stored = snapshot ?? StoredSnapshot(savedAt: Date(), atMeRecords: nil, replyRecords: nil)
-        let values = Array(records.prefix(maximumRecordsPerTab)).map(StoredRecord.init(record:))
-        switch tab {
-        case .atMe:
-            stored.atMeRecords = values
-        case .reply:
-            stored.replyRecords = values
-        case .message:
-            return
-        }
-        stored.savedAt = Date()
-        guard let data = try? JSONEncoder().encode(stored) else { return }
-        defaults.set(data, forKey: key(for: ownerID))
-    }
-
-    /// 消息会话也持久化：已读状态参与未读数 reconcile，避免启动初期
-    /// 服务器陈旧的 message 计数先上角标、列表落地后又消失的闪现。
-    func store(messageRecords: [NodeSeekMessageConversationRecord], ownerID: Int) {
-        var snapshot = decodedSnapshot(for: ownerID)
-        if let cachedSnapshot = snapshot, Date().timeIntervalSince(cachedSnapshot.savedAt) > maximumAge {
-            defaults.removeObject(forKey: key(for: ownerID))
-            snapshot = nil
-        }
-        var stored = snapshot ?? StoredSnapshot(savedAt: Date(), atMeRecords: nil, replyRecords: nil)
-        stored.messageRecords = Array(messageRecords.prefix(maximumRecordsPerTab)).map(StoredMessageRecord.init(record:))
-        stored.savedAt = Date()
-        guard let data = try? JSONEncoder().encode(stored) else { return }
-        defaults.set(data, forKey: key(for: ownerID))
-    }
-
-    private func decodedSnapshot(for ownerID: Int) -> StoredSnapshot? {
-        guard let data = defaults.data(forKey: key(for: ownerID)) else { return nil }
-        return try? JSONDecoder().decode(StoredSnapshot.self, from: data)
-    }
-
-    /// 一次性写入三份列表。
+    /// 异步落盘三份列表（传 nil 表示该标签页未加载、保留磁盘上的旧值）。
     ///
-    /// 每次 `store` 都要把整份 snapshot decode 出来再 encode 回去；通知页落盘
-    /// （`cacheCurrentNotificationData`）会连着写三份列表，逐份写就是三轮
-    /// decode + encode 往返。批量写入只做一轮。
+    /// 此前每补全一条通知正文就同步把整份 snapshot decode 出来再 encode 回去，
+    /// 且在 @MainActor 上做。现在调用方先 debounce 合并，这里再把
+    /// decode 合并 + encode + 写 UserDefaults 全部放到后台串行队列，
+    /// 主线程只传值类型副本进来。消息会话也一并持久化：已读状态参与未读数
+    /// reconcile，避免启动初期服务器陈旧的 message 计数先上角标、列表落地后又消失。
     func store(
+        atMeRecords: [NodeSeekNotificationRecord]?,
+        replyRecords: [NodeSeekNotificationRecord]?,
+        messageRecords: [NodeSeekMessageConversationRecord]?,
+        ownerID: Int
+    ) {
+        queue.async { [weak self] in
+            self?.storeSynchronously(
+                atMeRecords: atMeRecords,
+                replyRecords: replyRecords,
+                messageRecords: messageRecords,
+                ownerID: ownerID
+            )
+        }
+    }
+
+    /// 同步落盘：切账号前冲刷待写数据时用，保证随后从磁盘恢复的是最新一份。
+    /// 排在队列里已派发的异步写入之后执行，返回时队列已排空。
+    /// 只能从队列外调用（当前只有 @MainActor 缓存的切账号路径）。
+    func storeAndWait(
+        atMeRecords: [NodeSeekNotificationRecord]?,
+        replyRecords: [NodeSeekNotificationRecord]?,
+        messageRecords: [NodeSeekMessageConversationRecord]?,
+        ownerID: Int
+    ) {
+        queue.sync {
+            storeSynchronously(
+                atMeRecords: atMeRecords,
+                replyRecords: replyRecords,
+                messageRecords: messageRecords,
+                ownerID: ownerID
+            )
+        }
+    }
+
+    /// 等队列里已派发的异步写入全部完成。切账号恢复磁盘快照前调用，
+    /// 避免读到还没写完的旧数据、再拿它覆盖新数据。
+    func flush() {
+        queue.sync {}
+    }
+
+    /// 真正的落盘，只在 `queue` 上执行（storeAndWait/flush 的同步等待除外，
+    /// 它们同样经队列串行化）。
+    private func storeSynchronously(
         atMeRecords: [NodeSeekNotificationRecord]?,
         replyRecords: [NodeSeekNotificationRecord]?,
         messageRecords: [NodeSeekMessageConversationRecord]?,
@@ -203,6 +209,11 @@ private final class NodeSeekNotificationDiskCache {
         defaults.set(data, forKey: key(for: ownerID))
     }
 
+    private func decodedSnapshot(for ownerID: Int) -> StoredSnapshot? {
+        guard let data = defaults.data(forKey: key(for: ownerID)) else { return nil }
+        return try? JSONDecoder().decode(StoredSnapshot.self, from: data)
+    }
+
     private func key(for ownerID: Int) -> String {
         "\(keyPrefix).\(ownerID)"
     }
@@ -224,6 +235,23 @@ final class NodeSeekNotificationMemoryCache {
     private var replyRecords: [NodeSeekNotificationRecord]?
     private var messageRecords: [NodeSeekMessageConversationRecord]?
     private var unreadCount: NodeSeekNotificationUnreadCount?
+
+    /// 待落盘的一份完整内存状态。落盘走 debounce 合并：正文补全每完成一条
+    /// 就 store 一次、预取每轮连着 store 三份列表，此前每次都整份
+    /// decode + encode 写 UserDefaults。合并后一波写入只落盘一次，
+    /// 且编解码在磁盘缓存的后台队列做，不占主线程。
+    /// 代价是进程在合并窗口内被杀会丢最近几秒的内容缓存——只是正文/列表缓存，
+    /// 下次启动重新拉取即可；已读账本（ReadStateStore）仍是同步落盘，不受影响。
+    private struct PendingPersist {
+        let ownerID: Int
+        let atMeRecords: [NodeSeekNotificationRecord]?
+        let replyRecords: [NodeSeekNotificationRecord]?
+        let messageRecords: [NodeSeekMessageConversationRecord]?
+    }
+    private var pendingPersist: PendingPersist?
+    private var pendingPersistWorkItem: DispatchWorkItem?
+    private var persistGeneration = 0
+    private static let persistDebounceInterval: TimeInterval = 2
 
     init(defaults: UserDefaults = .standard) {
         persistentCache = NodeSeekNotificationDiskCache(defaults: defaults)
@@ -259,7 +287,7 @@ final class NodeSeekNotificationMemoryCache {
             return
         }
         guard let ownerID else { return }
-        persistentCache.store(records: resolvedRecords, for: tab, ownerID: ownerID)
+        schedulePersist(ownerID: ownerID)
     }
 
     func store(
@@ -272,7 +300,7 @@ final class NodeSeekNotificationMemoryCache {
             ownerID: ownerID
         )
         guard let ownerID else { return }
-        persistentCache.store(messageRecords: self.messageRecords ?? [], ownerID: ownerID)
+        schedulePersist(ownerID: ownerID)
     }
 
     /// 通知页落盘走这个入口：三份列表一次写入，磁盘只做一轮 decode + encode。
@@ -308,12 +336,61 @@ final class NodeSeekNotificationMemoryCache {
             )
         }
         guard let ownerID else { return }
-        persistentCache.store(
-            atMeRecords: self.atMeRecords,
-            replyRecords: self.replyRecords,
-            messageRecords: self.messageRecords,
-            ownerID: ownerID
+        schedulePersist(ownerID: ownerID)
+    }
+
+    /// 把当前三份内存列表登记为待落盘，并重置 debounce 计时。
+    /// 捕获的是值类型副本（数组写时复制），后续内存更新不会污染待写数据；
+    /// 新的 store 会用更新的副本替换旧待写数据，最终只写最新一份。
+    private func schedulePersist(ownerID: Int) {
+        pendingPersist = PendingPersist(
+            ownerID: ownerID,
+            atMeRecords: atMeRecords,
+            replyRecords: replyRecords,
+            messageRecords: messageRecords
         )
+        persistGeneration &+= 1
+        let generation = persistGeneration
+        pendingPersistWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.persistGeneration == generation,
+                  let pending = self.pendingPersist else {
+                return
+            }
+            self.pendingPersist = nil
+            self.pendingPersistWorkItem = nil
+            self.persistentCache.store(
+                atMeRecords: pending.atMeRecords,
+                replyRecords: pending.replyRecords,
+                messageRecords: pending.messageRecords,
+                ownerID: pending.ownerID
+            )
+        }
+        pendingPersistWorkItem = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.persistDebounceInterval,
+            execute: workItem
+        )
+    }
+
+    /// 立即冲刷待落盘数据并等后台队列排空。切账号恢复磁盘快照前必须调用：
+    /// 否则旧账号的待写数据可能在新账号恢复之后才落盘，
+    /// 或恢复时读到还没写完的旧快照、再拿它当权威覆盖新数据。
+    private func flushPendingPersist() {
+        pendingPersistWorkItem?.cancel()
+        pendingPersistWorkItem = nil
+        persistGeneration &+= 1
+        if let pending = pendingPersist {
+            pendingPersist = nil
+            persistentCache.storeAndWait(
+                atMeRecords: pending.atMeRecords,
+                replyRecords: pending.replyRecords,
+                messageRecords: pending.messageRecords,
+                ownerID: pending.ownerID
+            )
+        } else {
+            persistentCache.flush()
+        }
     }
 
     @discardableResult
@@ -426,6 +503,10 @@ final class NodeSeekNotificationMemoryCache {
     private func prepare(for ownerID: Int?) -> Bool {
         guard let ownerID else { return false }
         if self.ownerID != ownerID {
+            // 切账号前先把旧账号待落盘的数据冲刷完（同步等后台队列排空），
+            // 再从磁盘恢复新账号，避免读到半写状态或旧数据后写覆盖。
+            // 只在账号真正变化时付这个等待，日常调用不经过这里。
+            flushPendingPersist()
             self.ownerID = ownerID
             let restoredSnapshot = persistentCache.snapshot(for: ownerID)
             atMeRecords = restoredSnapshot?.atMeRecords.map {
@@ -463,6 +544,11 @@ final class NodeSeekNotificationReadStateStore {
     private let defaults: UserDefaults
     private let keyPrefix = "com.nodeseek.notification.local-read"
     private let maximumStoredIdentifiers = 1_200
+    /// 已读集合的内存缓存（key 为 defaults key）：`applyingLocalReadState`
+    /// 在每次 store 时都要取集合，正文补全逐条 store 时此前每次都从
+    /// UserDefaults 反序列化整个数组（上限 1200 个 id）并重建 Set，
+    /// 还在主线程上。账本只经本类写入，缓存与磁盘保持一致。
+    private var cachedIdentifiers: [String: Set<Int>] = [:]
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -522,12 +608,20 @@ final class NodeSeekNotificationReadStateStore {
     }
 
     private func identifiers(for tab: NodeSeekNotificationTab, ownerID: Int) -> Set<Int> {
-        let values = defaults.array(forKey: key(for: tab, ownerID: ownerID)) as? [Int] ?? []
-        return Set(values)
+        let storageKey = key(for: tab, ownerID: ownerID)
+        if let cached = cachedIdentifiers[storageKey] {
+            return cached
+        }
+        let values = defaults.array(forKey: storageKey) as? [Int] ?? []
+        let result = Set(values)
+        cachedIdentifiers[storageKey] = result
+        return result
     }
 
     private func save(_ values: Set<Int>, for tab: NodeSeekNotificationTab, ownerID: Int) {
         let trimmed = Array(values.sorted(by: >).prefix(maximumStoredIdentifiers))
+        // 缓存存截断后的集合，与磁盘内容一致，避免缓存里留着已被淘汰的 id。
+        cachedIdentifiers[key(for: tab, ownerID: ownerID)] = Set(trimmed)
         defaults.set(trimmed, forKey: key(for: tab, ownerID: ownerID))
     }
 

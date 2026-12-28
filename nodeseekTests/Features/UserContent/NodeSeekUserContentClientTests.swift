@@ -68,39 +68,6 @@ struct NodeSeekUserContentClientTests {
         ])
     }
 
-    @Test func loadsCommentsFromNestedPostAndReplyFields() async throws {
-        let client = makeClient(
-            responseBody: """
-            {
-              "success": true,
-              "comments": [
-                {
-                  "post": { "id": 715246, "title": "嵌套回复主题" },
-                  "reply": {
-                    "rank": 2,
-                    "floor_id": 27,
-                    "content": "![图](https://example.com/report.png)"
-                  }
-                }
-              ]
-            }
-            """
-        )
-
-        let records = try await client.loadComments(uid: 31037, page: 1)
-
-        #expect(records == [
-            UserCommentRecord(
-                postID: 715246,
-                title: "嵌套回复主题",
-                rank: 2,
-                floorID: 27,
-                text: "![图](https://example.com/report.png)"
-            )
-        ])
-        #expect(records.first?.displayText == "用户发送图片")
-    }
-
     @Test func loadsDiscussionsFromJSONAPI() async throws {
         let client = makeClient(
             responseBody: """
@@ -120,7 +87,64 @@ struct NodeSeekUserContentClientTests {
             UserDiscussionRecord(rank: 0, title: "【开源】使用codex撸了一个nodeseek的iOS客户端", postID: 717963)
         ])
     }
-    @Test func loadsDiscussionsWithStatisticsFromWrappedEnvelope() async throws {
+
+    // 以下用例只按接口实测键名断言：主题帖/收藏为 post_id、rank、title，
+    // 评论再加 floor_id、text。统计、作者等字段接口并不返回（靠逐帖补抓
+    // 详情补齐），即使响应里出现同名键也不应被采纳，防止恢复猜键解码。
+
+    @Test func loadsCommentsWithImageTextFromExactKeys() async throws {
+        let client = makeClient(
+            responseBody: """
+            {
+              "success": true,
+              "comments": [
+                {
+                  "post_id": 715246,
+                  "title": "图片回复主题",
+                  "rank": 2,
+                  "floor_id": 27,
+                  "text": "![图](https://example.com/report.png)"
+                }
+              ]
+            }
+            """
+        )
+
+        let records = try await client.loadComments(uid: 31037, page: 1)
+
+        #expect(records == [
+            UserCommentRecord(
+                postID: 715246,
+                title: "图片回复主题",
+                rank: 2,
+                floorID: 27,
+                text: "![图](https://example.com/report.png)"
+            )
+        ])
+        #expect(records.first?.displayText == "用户发送图片")
+    }
+
+    @Test func commentsDefaultMissingOptionalKeysAndDropRowsWithoutPostID() async throws {
+        let client = makeClient(
+            responseBody: """
+            {
+              "success": true,
+              "comments": [
+                { "post_id": 715247 },
+                { "title": "没有帖子编号", "rank": 3, "floor_id": 9, "text": "应被丢弃" }
+              ]
+            }
+            """
+        )
+
+        let records = try await client.loadComments(uid: 31037, page: 1)
+
+        #expect(records == [
+            UserCommentRecord(postID: 715247, title: "", rank: 0, floorID: 1, text: "")
+        ])
+    }
+
+    @Test func discussionsFromWrappedEnvelopeIgnoreUnmeasuredKeys() async throws {
         let client = makeClient(
             responseBody: """
             {
@@ -137,127 +161,28 @@ struct NodeSeekUserContentClientTests {
 
         let records = try await client.loadDiscussions(uid: 31037, page: 1)
 
+        // views/comments 不是实测键：统计保持为空，等待逐帖补抓详情。
         #expect(records == [
-            UserDiscussionRecord(rank: 0, title: "测试贴", postID: 12345, viewCount: 843, replyCount: 12)
+            UserDiscussionRecord(rank: 0, title: "测试贴", postID: 12345)
         ])
+        #expect(records.first?.viewCount == nil)
+        #expect(records.first?.replyCount == nil)
     }
 
-    @Test func loadsDiscussionsWithAlternativeStatFieldNames() async throws {
-        let client = makeClient(
-            responseBody: """
-            {
-              "success": true,
-              "discussions": [
-                { "rank": 0, "title": "备选字段", "post_id": 9001, "click": 120, "nComment": 7 }
-              ]
-            }
-            """
-        )
-
-        let records = try await client.loadDiscussions(uid: 31037, page: 1)
-
-        #expect(records == [
-            UserDiscussionRecord(rank: 0, title: "备选字段", postID: 9001, viewCount: 120, replyCount: 7)
-        ])
-    }
-
-    @Test func loadsDiscussionsWithNestedPostStatistics() async throws {
+    @Test func discussionsIgnoreNestedGuessedKeys() async throws {
         let client = makeClient(
             responseBody: """
             {
               "success": true,
               "discussions": [
                 {
+                  "post_id": 9002,
+                  "title": "嵌套字段不采纳",
                   "post": {
-                    "title": "嵌套统计主题帖",
-                    "id": 9002,
-                    "statistics": { "n_view": "4096", "n_comment": 28 }
-                  }
-                }
-              ]
-            }
-            """
-        )
-
-        let records = try await client.loadDiscussions(uid: 31037, page: 1)
-
-        #expect(records == [
-            UserDiscussionRecord(rank: 0, title: "嵌套统计主题帖", postID: 9002, viewCount: 4096, replyCount: 28)
-        ])
-    }
-
-    @Test func nestedStatisticsWinOverOuterPlaceholderValues() async throws {
-        let client = makeClient(
-            responseBody: """
-            {
-              "success": true,
-              "discussions": [
-                {
-                  "title": "真实统计优先", "post_id": 9010, "view_count": 0, "reply_count": 0,
-                  "post": {
-                    "statistics": { "viewCount": "1.2K", "replyCount": "36" }
-                  }
-                }
-              ]
-            }
-            """
-        )
-
-        let records = try await client.loadDiscussions(uid: 31037, page: 1)
-
-        #expect(records == [
-            UserDiscussionRecord(rank: 0, title: "真实统计优先", postID: 9010, viewCount: 1200, replyCount: 36)
-        ])
-    }
-
-    @Test func deeplyWrappedStatisticsWinOverAllPlaceholderValues() async throws {
-        let client = makeClient(
-            responseBody: """
-            {
-              "success": true,
-              "data": {
-                "payload": {
-                  "discussions": [
-                    {
-                      "title": "多层统计主题", "post_id": 9011, "views": 0, "comments": 0,
-                      "post_data": {
-                        "statistics": {
-                          "metrics": { "view_count": "8,901", "reply_count": "47" }
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-            """
-        )
-
-        let records = try await client.loadDiscussions(uid: 31037, page: 1)
-
-        #expect(records == [
-            UserDiscussionRecord(rank: 0, title: "多层统计主题", postID: 9011, viewCount: 8901, replyCount: 47)
-        ])
-    }
-
-    @Test func loadsDiscussionsWithNestedLatestReplyAndNodeMetadata() async throws {
-        let client = makeClient(
-            responseBody: """
-            {
-              "success": true,
-              "discussions": [
-                {
-                  "post": {
-                    "id": 9012,
-                    "title": "完整的主题帖元信息",
-                    "viewNum": "8,888",
-                    "replyNum": 19,
+                    "statistics": { "n_view": 4096, "n_comment": 28 },
                     "node": { "nodeName": "日常" }
                   },
-                  "lastReply": {
-                    "createdAt": "昨天 18:20",
-                    "user": { "member_name": "最后回复者", "member_id": 9527 }
-                  }
+                  "lastReply": { "createdAt": "昨天 18:20" }
                 }
               ]
             }
@@ -267,54 +192,46 @@ struct NodeSeekUserContentClientTests {
         let records = try await client.loadDiscussions(uid: 31037, page: 1)
 
         #expect(records == [
-            UserDiscussionRecord(
-                rank: 0,
-                title: "完整的主题帖元信息",
-                postID: 9012,
-                viewCount: 8888,
-                replyCount: 19,
-                lastActivityText: "昨天 18:20",
-                lastReplyAuthorName: "最后回复者",
-                lastReplyAuthorID: 9527,
-                nodeName: "日常"
-            )
+            UserDiscussionRecord(rank: 0, title: "嵌套字段不采纳", postID: 9002)
         ])
+        #expect(records.first?.nodeName == nil)
+        #expect(records.first?.lastActivityText == nil)
     }
-    @Test func loadsCollectionsWithStatistics() async throws {
+
+    @Test func discussionsDropRowsMissingPostIDOrTitleAndDefaultRank() async throws {
         let client = makeClient(
             responseBody: """
             {
               "success": true,
-              "collections": [
-                { "title": "收藏贴", "post_id": 700, "rank": 0, "view_count": 2000, "reply_count": 30 }
+              "discussions": [
+                { "title": "没有帖子编号" },
+                { "post_id": 9003 },
+                { "post_id": 9004, "title": "  缺 rank 时默认为零  " }
               ]
             }
             """
         )
 
-        let records = try await client.loadCollections(page: 1, uid: 31037)
+        let records = try await client.loadDiscussions(uid: 31037, page: 1)
 
         #expect(records == [
-            UserCollectionRecord(title: "收藏贴", postID: 700, rank: 0, viewCount: 2000, replyCount: 30)
+            UserDiscussionRecord(rank: 0, title: "缺 rank 时默认为零", postID: 9004)
         ])
     }
 
-    @Test func loadsCollectionsWithNestedPostStatistics() async throws {
+    @Test func collectionsIgnoreUnmeasuredKeys() async throws {
         let client = makeClient(
             responseBody: """
             {
               "success": true,
               "collections": [
                 {
-                  "username": "收藏者",
-                  "post": {
-                    "title": "嵌套统计收藏贴",
-                    "id": 701,
-                    "statistics": {
-                      "n_view": "2401",
-                      "n_comment": 31
-                    }
-                  }
+                  "title": "收藏贴",
+                  "post_id": 700,
+                  "rank": 0,
+                  "view_count": 2000,
+                  "reply_count": 30,
+                  "member": { "username": "真实作者", "avatar_url": "/avatar/700.png" }
                 }
               ]
             }
@@ -323,27 +240,23 @@ struct NodeSeekUserContentClientTests {
 
         let records = try await client.loadCollections(page: 1, uid: 31037)
 
+        // 作者与统计不是实测键：保持为空，等待逐帖补抓详情。
         #expect(records == [
-            UserCollectionRecord(title: "嵌套统计收藏贴", postID: 701, rank: 0, viewCount: 2401, replyCount: 31)
+            UserCollectionRecord(title: "收藏贴", postID: 700, rank: 0)
         ])
+        #expect(records.first?.authorName == nil)
+        #expect(records.first?.viewCount == nil)
     }
 
-    @Test func loadsCollectionsWithNestedAuthorProfile() async throws {
+    @Test func collectionsDropRowsMissingPostIDOrTitleAndDefaultRank() async throws {
         let client = makeClient(
             responseBody: """
             {
               "success": true,
               "collections": [
-                {
-                  "post": {
-                    "id": 702,
-                    "title": "带作者资料的收藏贴",
-                    "member": {
-                      "username": "真实作者",
-                      "avatar_url": "/avatar/702.png"
-                    }
-                  }
-                }
+                { "post_id": 701 },
+                { "title": "没有帖子编号", "rank": 1 },
+                { "post_id": 702, "title": "缺 rank 的收藏" }
               ]
             }
             """
@@ -352,13 +265,7 @@ struct NodeSeekUserContentClientTests {
         let records = try await client.loadCollections(page: 1, uid: 31037)
 
         #expect(records == [
-            UserCollectionRecord(
-                title: "带作者资料的收藏贴",
-                postID: 702,
-                rank: 0,
-                authorName: "真实作者",
-                avatarURL: URL(string: "https://www.nodeseek.com/avatar/702.png")
-            )
+            UserCollectionRecord(title: "缺 rank 的收藏", postID: 702, rank: 0)
         ])
     }
 }
@@ -369,7 +276,8 @@ private func makeClient(responseBody: String) -> NodeSeekUserContentClient {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [MockURLProtocol.self]
     let session = URLSession(configuration: configuration)
-    return NodeSeekUserContentClient(session: session)
+    // 注入空的 cookie 准备，避免测试触碰 WebView 的真实 cookie 同步。
+    return NodeSeekUserContentClient(session: session, cookiePreparer: {})
 }
 
 private final class MockURLProtocol: URLProtocol, @unchecked Sendable {

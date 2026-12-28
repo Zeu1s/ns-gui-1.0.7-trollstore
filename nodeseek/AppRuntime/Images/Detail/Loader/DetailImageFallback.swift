@@ -20,13 +20,6 @@ enum DetailImageFallback {
 
     static let image: UIImage = .init(data: pngData) ?? UIImage()
 
-    static let decodedPayload = DetailDecodedImagePayload(
-        data: pngData,
-        mimeType: "image/png",
-        image: image,
-        isFallback: true
-    )
-
     static func originalDataPayload(source: DetailImageLoadSource) -> DetailOriginalDataPayload {
         DetailOriginalDataPayload(
             data: pngData,

@@ -100,6 +100,11 @@ final class PostPageContainerViewController: UIPageViewController {
         hostViewControllers[category]?.refreshFirstPageKeepingContent()
     }
 
+    /// 静默刷新（切板块/切回首页）：带 TTL 节流，见 Presenter。
+    func refreshFirstPageIfStale(for category: PostListCategoryItem) {
+        hostViewControllers[category]?.refreshFirstPageIfStale()
+    }
+
     func scrollToTop(for category: PostListCategoryItem, animated: Bool) {
         hostViewControllers[category]?.scrollToTop(animated: animated)
     }

@@ -241,6 +241,11 @@ final class ProfileTabViewController: UIViewController {
                 armReadmeResolveWatchdog(userID: userID)
             }
             activeUserID = userID
+            // readme 与资料并行加载，不再等资料成功（或重试耗尽）才开始：
+            // 两条链互不依赖，串行等于把 readme 的等待整段叠在资料后面。
+            // readme 区在 userInfo 落地前不展示，提前加载好正好直接显示；
+            // 代次守卫保证切用户/下拉刷新后旧结果不会写回来。
+            loadReadme(for: userID)
             // 站点的 503 是成片的（真机日志 108 秒里 8 次），只重试一次、还只隔
             // 0.7 秒，基本必然撞在同一个窗口里，然后页面就一直停在错误态，
             // 等用户手动下拉。改成阶梯退避自动重试，全失败才落错误态。
@@ -269,7 +274,7 @@ final class ProfileTabViewController: UIViewController {
                     )
                     refreshControl.endRefreshing()
                     tableView.reloadData()
-                    loadReadme(for: userID)
+                    // readme 已在重试循环前并行启动，这里不再重复发起。
                     loadDailyGrowth()
                     return
                 } catch {
@@ -285,10 +290,8 @@ final class ProfileTabViewController: UIViewController {
                     } else {
                         AppLog.warning(.account, "个人资料刷新失败，保留已展示内容: \(error.localizedDescription)")
                     }
-                    // 已登录用户的 readme 独立重载，不因资料接口失败而卡在失败态。
-                    if let userID = requestedUserID ?? currentUserID {
-                        loadReadme(for: userID)
-                    }
+                    // readme 已并行独立加载，不因资料接口失败而卡在失败态，
+                    // 这里不再重复发起（重复发起等于把整条兜底链再跑一遍）。
                     break
                 }
             }
@@ -332,6 +335,22 @@ final class ProfileTabViewController: UIViewController {
         tableView.reloadData()
         Task { [weak self] in
             guard let self else { return }
+            // 先试 URLSession 空间页 SSR：拿到可直接渲染的 readme 就不必走
+            // getInfo?readme=1 的隐藏 WebView（要握全局页面动作锁，最坏十几秒，
+            // 还把投票状态等其它页面动作排在后面）。SSR 结果拿不准
+            // （带链接/图片/行内样式标签、或根本没拿到）时不采纳，
+            // 原样回落到下面的 getInfo 链，兜底链一条不少。
+            if let ssrReadme = await self.accountSettingsClient.loadReadmeViaSpaceSSR(userID: userID),
+               let accepted = Self.acceptableSSRReadme(ssrReadme) {
+                guard self.readmeLoadGeneration == generation, self.activeUserID == userID else { return }
+                self.readme = accepted
+                Self.storeCachedReadme(self.readme, for: userID)
+                self.readmeLoadFailed = false
+                self.hasResolvedReadme = true
+                self.tableView.reloadData()
+                return
+            }
+            guard self.readmeLoadGeneration == generation else { return }
             do {
                 let profile = try await self.accountSettingsClient.loadProfile(userID: userID)
                 guard self.readmeLoadGeneration == generation else { return }
@@ -379,6 +398,58 @@ final class ProfileTabViewController: UIViewController {
             self.tableView.reloadData()
         }
     }
+    /// 判断空间页 SSR 提取的 readme 能否直接交给 Readme 单元格渲染。
+    ///
+    /// SSR 给的是渲染后的 HTML，单元格只认两种输入：markdown/纯文本原文，
+    /// 或带结构化标签（div/table/ul 等）的 HTML。只带 p/br 的纯文本段落
+    /// 可以安全还原成纯文本；带 a/img/strong 等行内标签的还原会丢链接、
+    /// 图片或样式，一律不采纳（返回 nil），回落 getInfo 链拿原文。
+    private static func acceptableSSRReadme(_ html: String) -> String? {
+        let trimmed = html.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty == false else { return nil }
+        if trimmed.contains("<") == false {
+            return trimmed
+        }
+        // 结构化 HTML 单元格能直接渲染（标签口径与 ProfileReadmeCell 一致）。
+        let structuralTags: [String] = [
+            "div", "section", "table", "style", "center", "font",
+            "h1", "h2", "h3", "h4", "h5", "h6",
+            "ul", "ol", "li", "blockquote", "pre", "hr", "form", "iframe", "marquee"
+        ]
+        let lowered = trimmed.lowercased()
+        for tag in structuralTags {
+            if lowered.contains("<\(tag) ") || lowered.contains("<\(tag)>") {
+                return trimmed
+            }
+        }
+        // 只剩 p/br 段落标签时还原纯文本；还有别的标签就放弃。
+        var text = trimmed.replacingOccurrences(
+            of: "</p>",
+            with: "\n\n",
+            options: .caseInsensitive
+        )
+        text = text.replacingOccurrences(
+            of: "<p(\\s[^>]*)?>",
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        text = text.replacingOccurrences(
+            of: "<br(\\s[^>]*)?/?>",
+            with: "\n",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        guard text.contains("<") == false else { return nil }
+        // 还原常见实体，&amp; 必须最后，避免把 &amp;lt; 二次还原成 <。
+        text = text.replacingOccurrences(of: "&nbsp;", with: " ")
+        text = text.replacingOccurrences(of: "&lt;", with: "<")
+        text = text.replacingOccurrences(of: "&gt;", with: ">")
+        text = text.replacingOccurrences(of: "&quot;", with: "\"")
+        text = text.replacingOccurrences(of: "&#39;", with: "'")
+        text = text.replacingOccurrences(of: "&amp;", with: "&")
+        let result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? nil : result
+    }
+
     private static func readmeCacheKey(for userID: Int) -> String {
         "NodeSeekProfile.readme.\(userID)"
     }

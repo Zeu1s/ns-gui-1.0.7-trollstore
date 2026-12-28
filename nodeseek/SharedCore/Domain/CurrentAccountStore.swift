@@ -42,9 +42,17 @@ actor CurrentAccountStore {
 
     func save(_ account: AccountResponse, updatedAt: Date = Date()) {
         let snapshot = Snapshot(account: account, updatedAt: updatedAt)
+        // 账号内容没变时只刷新内存里的 updatedAt，不写盘：机会式解析在每次
+        // 列表/详情加载后都会 save 一次，此前仅因 updatedAt 不同就整份
+        // encode + 写 UserDefaults。磁盘上的 updatedAt 因此可能偏旧，
+        // 后果只是下次启动 shouldRefresh 更容易判定过期、多刷新一次账号，
+        // 登录态本身（磁盘上那份 account）不受影响。
+        let accountUnchanged: Bool = cachedSnapshot?.account == account
         cachedSnapshot = snapshot
         Self.lastLoadedSnapshot = snapshot
-        persist(snapshot)
+        if accountUnchanged == false {
+            persist(snapshot)
+        }
     }
 
     func clear() {

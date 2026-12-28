@@ -5,9 +5,9 @@
 
 import Foundation
 
-/// 星辰明细：URLSession.shared 直接调星辰接口（会话 cookie 已由
-/// NodeSeekCookieSession 同步到 HTTPCookieStorage.shared，URLSession.shared
-/// 默认使用 shared storage 即自动携带登录态）。
+/// 星辰明细：用共享会话直接调星辰接口（会话 cookie 已由
+/// NodeSeekCookieSession 同步到 HTTPCookieStorage.shared，共享会话
+/// 使用同一存储即自动携带登录态）。
 /// 响应字段多候选容错，解析失败时把原始 body 片段记入日志便于定位。
 enum NodeSeekStardustHTTPClient {
     struct Page {
@@ -28,7 +28,7 @@ enum NodeSeekStardustHTTPClient {
         var request = URLRequest(url: url)
         WebRequestFingerprint.applyJSONHeaders(to: &request, referer: NodeSeekSite.baseURL.appendingPathComponent("space/\(uid)"))
 
-        let (data, urlResponse) = try await URLSession.shared.data(for: request)
+        let (data, urlResponse) = try await NodeSeekHTTPSession.shared.data(for: request)
         if let http = urlResponse as? HTTPURLResponse, (200..<300).contains(http.statusCode) == false {
             let snippet = String(data: data.prefix(400), encoding: .utf8) ?? ""
             AppLog.warning(.service, "星辰接口 HTTP \(http.statusCode): \(snippet)")

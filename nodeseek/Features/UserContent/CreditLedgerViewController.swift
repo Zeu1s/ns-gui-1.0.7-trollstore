@@ -17,7 +17,6 @@ final class CreditLedgerViewController: UIViewController {
     private let kind: CreditLedgerRecord.Kind
     private let uid: Int
     private let client = NodeSeekCreditLedgerClient()
-    private let records: [CreditLedgerRecord] = []
 
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private let refreshControl = UIRefreshControl()
@@ -29,6 +28,9 @@ final class CreditLedgerViewController: UIViewController {
     private var currentPage = 1
     private var hasMorePages = true
     private var isLoadingMore = false
+    /// 加载代次：下拉刷新时递增，作废在途的加载更多与上一次刷新，
+    /// 慢响应回来验代次不一致就丢弃，避免旧分页拼到新列表上。
+    private var loadGeneration = 0
 
     init(kind: CreditLedgerRecord.Kind, uid: Int) {
         self.kind = kind
@@ -78,12 +80,14 @@ final class CreditLedgerViewController: UIViewController {
     }
 
     private func reloadFirstPage() {
+        loadGeneration += 1
         currentPage = 1
         hasMorePages = true
-        load(page: 1, isRefresh: true)
+        isLoadingMore = false
+        load(page: 1, isRefresh: true, generation: loadGeneration)
     }
 
-    private func load(page: Int, isRefresh: Bool) {
+    private func load(page: Int, isRefresh: Bool, generation: Int) {
         if isRefresh {
             displayMode = items.isEmpty ? .loading : .content
             applyDisplayState()
@@ -92,7 +96,8 @@ final class CreditLedgerViewController: UIViewController {
             guard let self else { return }
             do {
                 let loaded = try await client.loadLedger(kind: kind, page: page, uid: uid)
-                guard isViewLoaded else { return }
+                // 已被刷新作废：不碰新一代的状态，直接丢弃。
+                guard generation == loadGeneration, isViewLoaded else { return }
                 if page == 1 {
                     items = loaded
                 } else {
@@ -107,7 +112,7 @@ final class CreditLedgerViewController: UIViewController {
                 applyDisplayState()
                 tableView.reloadData()
             } catch {
-                guard isViewLoaded else { return }
+                guard generation == loadGeneration, isViewLoaded else { return }
                 isLoadingMore = false
                 refreshControl.endRefreshing()
                 if page > 1 {
@@ -220,7 +225,7 @@ extension CreditLedgerViewController: UITableViewDataSource, UITableViewDelegate
               indexPath.row >= items.count - 5 else { return }
         isLoadingMore = true
         currentPage += 1
-        load(page: currentPage, isRefresh: false)
+        load(page: currentPage, isRefresh: false, generation: loadGeneration)
     }
 
     private static func dateText(from date: Date) -> String {

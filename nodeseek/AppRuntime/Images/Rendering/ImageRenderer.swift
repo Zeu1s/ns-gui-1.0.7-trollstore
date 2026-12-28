@@ -33,7 +33,13 @@ enum ImageRenderer {
 
     static func pixelSize(data: Data, mimeType: String?) -> CGSize? {
         if shouldRenderSVG(data: data, mimeType: mimeType) {
-            return renderSVGImage(data: data)?.size
+            // 只取尺寸不光栅化：展示时还要再渲染一遍，
+            // 这里先完整渲染等于同一份 SVG 做两遍重活。
+            return SVGImageRenderer.imageSize(
+                from: data,
+                fallbackSize: Limits.svgFallbackSize,
+                maxPixelSide: Limits.maxSVGPixelSide
+            )
         }
 
         let options = [kCGImageSourceShouldCache: false] as CFDictionary

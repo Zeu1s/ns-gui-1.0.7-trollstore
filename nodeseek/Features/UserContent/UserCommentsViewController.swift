@@ -25,6 +25,9 @@ final class UserCommentsViewController: UIViewController {
     private var isLoadingFirstPage = false
     private var isLoadingMore = false
     private var lastBatchFetchRequestedCount: Int?
+    /// 加载代次：刷新（首屏重拉）时递增，作废在途的加载更多，
+    /// 慢响应回来验代次不一致就丢弃，避免旧分页拼到新列表上。
+    private var loadGeneration = 0
     private let skeletonRowCount = 9
     var onSelectPost: ((PostSummary, Int, String?) -> Void)?
 
@@ -87,6 +90,8 @@ final class UserCommentsViewController: UIViewController {
 
     private func loadFirstPage() {
         guard !isLoadingFirstPage else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoadingFirstPage = true
         hasMorePages = true
         nextPage = 2
@@ -98,9 +103,11 @@ final class UserCommentsViewController: UIViewController {
             do {
                 let uid = try await resolveUID()
                 let loaded = try await client.loadComments(uid: uid, page: 1)
+                guard generation == loadGeneration else { return }
                 self.uid = uid
                 finishFirstPage(records: loaded)
             } catch {
+                guard generation == loadGeneration else { return }
                 showFirstPageError(error.localizedDescription)
             }
         }
@@ -112,12 +119,16 @@ final class UserCommentsViewController: UIViewController {
         isLoadingMore = true
         footerView.startAnimating()
         let page = nextPage
+        let generation = loadGeneration
         Task { [weak self] in
             guard let self else { return }
             do {
                 let loaded = try await client.loadComments(uid: uid, page: page)
+                // 已被刷新作废：不碰新一代的标志位与页脚，直接丢弃。
+                guard generation == loadGeneration else { return }
                 finishLoadMore(records: loaded, page: page)
             } catch {
+                guard generation == loadGeneration else { return }
                 isLoadingMore = false
                 footerView.stopAnimating()
             }

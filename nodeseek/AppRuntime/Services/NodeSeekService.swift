@@ -44,7 +44,14 @@ struct NodeSeekService: Sendable {
         self.htmlClient = htmlClient
         self.parser = parser ?? KannaNodeSeekParser(
             baseURL: baseURL,
-            debugLogger: { AppLog.debug(.account, $0) }
+            // 诊断（文件日志）没开时不转发解析器 debug：这类行只对排查有用，
+            // 平时转发等于每次解析都多拼一遍字符串、多写一行日志。
+            // 闭包里现查开关，运行中打开文件日志后新构造的 service 立即生效。
+            debugLogger: { message in
+                if NodeSeekDebugConfig.enableFileLogging {
+                    AppLog.debug(.account, message)
+                }
+            }
         )
         self.challengeDetector = challengeDetector
         self.currentAccountStore = currentAccountStore
@@ -132,10 +139,14 @@ struct NodeSeekService: Sendable {
         AppLog.debug(.account, "service: request \(targetURL.absoluteString)")
         let response = try await htmlClient.get(targetURL)
         AppLog.info(.service, "账号信息抓取返回 status=\(response.statusCode), htmlLength=\(response.html.count), finalURL=\(response.finalURL.absoluteString)")
-        AppLog.debug(
-            .account,
-            "service: response status=\(response.statusCode) len=\(response.html.count) final=\(response.finalURL.path) userCard=\(response.html.contains("user-card")) usercardMe=\(response.html.contains("usercard-me")) tempScript=\(response.html.contains("temp-script")) capturedConfig=\(response.html.contains("nodeseek-captured-config")) memberID=\(response.html.contains("member_id"))"
-        )
+        // 五次整页 contains 扫描只为这一行诊断日志服务：诊断没开时整段跳过，
+        // 不为一行没人看的日志把整页 HTML 扫五遍。
+        if NodeSeekDebugConfig.enableFileLogging {
+            AppLog.debug(
+                .account,
+                "service: response status=\(response.statusCode) len=\(response.html.count) final=\(response.finalURL.path) userCard=\(response.html.contains("user-card")) usercardMe=\(response.html.contains("usercard-me")) tempScript=\(response.html.contains("temp-script")) capturedConfig=\(response.html.contains("nodeseek-captured-config")) memberID=\(response.html.contains("member_id"))"
+            )
+        }
 
         if let challenge = challengeDetector.detect(response: response) {
             AppLog.warning(.service, "检测到账号信息 challenge: \(challenge.logDescription)")
@@ -279,25 +290,162 @@ struct NodeSeekService: Sendable {
         return components.url ?? baseURL.appendingPathComponent("search")
     }
 
+    /// 机会式账号更新：只截账号相关片段解析，不再为它整页建一遍 DOM
+    /// （主解析紧接着还要再建一次）。片段覆盖解析器的三个账号来源与通知链接：
+    /// temp-script / nodeseek-captured-config 两个配置脚本、右栏
+    /// #nsk-right-panel-container（user-card）、页眉 #nsk-head（通知链接）。
+    ///
+    /// 保守兜底：片段解析不出已登录账号、通知链接疑似被截断、或片段截取失败时，
+    /// 一律回落到原来的整页解析，行为与改动前一致；只有片段明确解析成功才省掉
+    /// 整页那遍。页面里连三个账号来源的标记都没有时直接返回——整页解析在这种
+    /// 页面上也只能得到游客账号，而这里本来就只保存已登录账号，结果等价。
     private func updateCurrentAccountIfPresent(in html: String) async {
         guard let currentAccountStore else { return }
-        guard htmlContainsCurrentAccountSignal(html) else { return }
 
+        switch Self.accountFragment(in: html) {
+        case .noAccountSignal:
+            return
+        case .fragment(let fragment):
+            // 通知链接没解析出来、但页面里明明有 /notification 时，可能是页眉
+            // 片段把链接截掉了；这种情况下不冒险保存缺通知的账号，回落整页。
+            if let account = try? parser.parseAccount(html: fragment),
+               account.isLoggedIn,
+               account.notification != nil || html.contains("/notification") == false {
+                await currentAccountStore.save(account)
+                AppLog.debug(.account, "service: opportunistic account save (fragment) -> loggedIn=\(account.isLoggedIn) name=\(account.displayName)")
+                return
+            }
+            await updateCurrentAccountFromFullPage(html, store: currentAccountStore)
+        case .extractionFailed:
+            await updateCurrentAccountFromFullPage(html, store: currentAccountStore)
+        }
+    }
+
+    /// 原来的整页机会式解析，片段路径拿不准时走这里，语义不变。
+    private func updateCurrentAccountFromFullPage(_ html: String, store: CurrentAccountStore) async {
         do {
             let account = try parser.parseAccount(html: html)
             guard account.isLoggedIn else { return }
-            await currentAccountStore.save(account)
+            await store.save(account)
             AppLog.debug(.account, "service: opportunistic account save -> loggedIn=\(account.isLoggedIn) name=\(account.displayName)")
         } catch {
             AppLog.debug(.account, "service: opportunistic account parse failed \(error.localizedDescription)")
         }
     }
 
-    private func htmlContainsCurrentAccountSignal(_ html: String) -> Bool {
-        html.contains("user-card")
-            || html.contains(#"id="temp-script""#)
-            || html.contains(#"id='temp-script'"#)
-            || html.contains("nodeseek-captured-config")
+    private enum AccountFragmentResult {
+        case noAccountSignal
+        case fragment(String)
+        case extractionFailed
+    }
+
+    private enum FragmentSlice {
+        case absent
+        case slice(String)
+        case failed
+    }
+
+    /// 拼账号片段。顺序有讲究：解析器对每个来源取文档中第一个匹配，
+    /// 所以完整截取的脚本放最前（避免页眉/右栏窗口里被截断的脚本副本抢先），
+    /// 右栏在页眉之前（避免页眉窗口延伸进正文时，里面截断的 user-card 副本抢先）。
+    private static func accountFragment(in html: String) -> AccountFragmentResult {
+        var parts: [String] = []
+        var foundAccountSignal = false
+
+        for marker in ["temp-script", "nodeseek-captured-config"] {
+            switch scriptElement(in: html, marker: marker) {
+            case .absent:
+                break
+            case .slice(let part):
+                foundAccountSignal = true
+                parts.append(part)
+            case .failed:
+                return .extractionFailed
+            }
+        }
+        // 右栏窗口给足：user-card 在右栏顶部，80k 足够覆盖整张卡片；
+        // 截断的尾巴 libxml2 会自行闭合，不影响卡片内的字段。
+        switch slice(in: html, marker: "nsk-right-panel-container", length: 80_000) {
+        case .absent:
+            break
+        case .slice(let part):
+            foundAccountSignal = true
+            parts.append(part)
+        case .failed:
+            return .extractionFailed
+        }
+        // 页眉只为通知链接存在，本身不算账号信号。
+        switch slice(in: html, marker: "nsk-head", length: 40_000) {
+        case .absent:
+            break
+        case .slice(let part):
+            parts.append(part)
+        case .failed:
+            return .extractionFailed
+        }
+
+        guard foundAccountSignal else { return .noAccountSignal }
+        return .fragment("<html><body>" + parts.joined() + "</body></html>")
+    }
+
+    /// 从带指定 id 的标签起截一段固定长度的片段。
+    private static func slice(in html: String, marker: String, length: Int) -> FragmentSlice {
+        guard let markerRange = idAttributeRange(in: html, marker: marker) else {
+            return .absent
+        }
+        guard let tagStart = tagStartIndex(in: html, before: markerRange.lowerBound) else {
+            return .failed
+        }
+        let sliceEnd: String.Index = html.index(tagStart, offsetBy: length, limitedBy: html.endIndex) ?? html.endIndex
+        return .slice(String(html[tagStart..<sliceEnd]))
+    }
+
+    /// 完整截取带指定 id 的 script 元素。找不到闭合标签就不截，
+    /// 回落整页解析，避免拿半截配置解析出错误账号。
+    private static func scriptElement(in html: String, marker: String) -> FragmentSlice {
+        guard let markerRange = idAttributeRange(in: html, marker: marker) else {
+            return .absent
+        }
+        guard let tagStart = tagStartIndex(in: html, before: markerRange.lowerBound) else {
+            return .failed
+        }
+        // 配置脚本可能是 base64 大块，上限给足；超限或无闭合标签都回落整页。
+        let searchEnd: String.Index = html.index(tagStart, offsetBy: 262_144, limitedBy: html.endIndex) ?? html.endIndex
+        guard let closeRange = html.range(of: "</script>", range: tagStart..<searchEnd) else {
+            return .failed
+        }
+        return .slice(String(html[tagStart..<closeRange.upperBound]))
+    }
+
+    /// id 属性在整页中的位置。只认属性写法，不认 CSS/脚本里对同名 id 的提及——
+    /// 那些提及在整页解析里同样匹配不到账号元素，按不存在处理是等价的。
+    private static func idAttributeRange(in html: String, marker: String) -> Range<String.Index>? {
+        let forms: [String] = [
+            "id=\"\(marker)\"",
+            "id='\(marker)'",
+            "id = \"\(marker)\"",
+            "id = '\(marker)'",
+            "id=\(marker)"
+        ]
+        var earliest: Range<String.Index>? = nil
+        for form in forms {
+            guard let range = html.range(of: form) else { continue }
+            if let current = earliest {
+                if range.lowerBound < current.lowerBound {
+                    earliest = range
+                }
+            } else {
+                earliest = range
+            }
+        }
+        return earliest
+    }
+
+    /// 回退到标签起始的 "<"：标记在 id 属性里，"<" 就在前面不远处；
+    /// 找不到说明这处匹配不在标签内（例如脚本字符串），不冒险截取。
+    private static func tagStartIndex(in html: String, before markerStart: String.Index) -> String.Index? {
+        let searchStart: String.Index = html.index(markerStart, offsetBy: -512, limitedBy: html.startIndex) ?? html.startIndex
+        return html[searchStart..<markerStart].lastIndex(of: "<")
     }
 }
 

@@ -24,8 +24,11 @@ private final class WebViewCacheTuner {
     private static let lock = NSLock()
     private static var tuned = false
 
-    private static let minMemoryCapacity = 64 * 1024 * 1024
-    private static let minDiskCapacity = 512 * 1024 * 1024
+    // 保守下调：隐藏 WebView 只抓 HTML 且子资源已被拦截，
+    // 原来 64/512MB 的下限远超实际需要，常驻占用内存与磁盘。
+    // 仍取系统当前值与下限的较大者，不把系统给的容量强行缩小。
+    private static let minMemoryCapacity = 32 * 1024 * 1024
+    private static let minDiskCapacity = 256 * 1024 * 1024
 
     static func tuneIfNeeded() {
         lock.lock()
@@ -411,17 +414,23 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
     static func loader(for channel: HiddenWebViewChannel) -> HiddenWebViewLoader {
         switch channel {
         case .shared:
+            shared.channel = channel
             return shared
         case .isolated(let id):
             if let existing = isolatedLoaders[id] {
                 return existing
             }
             let loader = HiddenWebViewLoader()
+            loader.channel = channel
             isolatedLoaders[id] = loader
             return loader
         }
     }
 
+    /// 只有普通抓取的 isolated 通道会在每次请求后走到这里释放。
+    /// 动作页调度器用的是固定 isolated 通道、从不调用本方法，
+    /// 它们的 loader 靠闲置释放（见 scheduleIdleRelease）回收页面，
+    /// 下次取用时若已被移除会自动新建，冷启动首请求慢一点可接受。
     static func releaseLoader(for channel: HiddenWebViewChannel) {
         guard case .isolated(let id) = channel else { return }
         isolatedLoaders.removeValue(forKey: id)
@@ -440,7 +449,18 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
     private var statusCode = 200
     private var headers: [String: String] = [:]
     private var initialURL: URL?
+    /// 仅动作页加载保留整页响应，供预热后紧接着的动作复用同一 DOM；
+    /// 普通抓取在 resolve 后立即清掉，不常驻整页 HTML。
     private var lastCompletedResponse: HTMLResponse?
+    private var retainsCompletedResponseForCurrentLoad = false
+    /// 自己所属的通道，闲置释放时用来把 isolated loader 从注册表移除。
+    private var channel: HiddenWebViewChannel?
+    private var idleReleaseTask: Task<Void, Never>?
+    /// 闲置多久后释放页面。必须远大于动作脚本的执行上限
+    /// （脚本超时按 timeoutInterval 计算，默认 20 秒），
+    /// 否则会在动作执行中途把页面清掉；120 秒足够覆盖
+    /// 预热后用户点动作的间隔，又不让页面无限常驻。
+    private static let idleReleaseIntervalNanoseconds: UInt64 = 120_000_000_000
     private var completed = false
     private var challengePollCount = 0
     private let maxChallengePollCount = 10
@@ -454,10 +474,19 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         HiddenWebViewResourceBlocker.attach(to: configuration)
         self.webView = NoBounceWebView(frame: .zero, configuration: configuration)
         self.webView.customUserAgent = WebRequestFingerprint.userAgent
+        // 这里的 websiteDataStore 是 .default()，适配器包的正是系统
+        // 全局 cookie 存储。以前把适配器当自定义存储传给便捷构造器，
+        // allowsSyncThrottle 被推断为 false，10 秒节流对隐藏 WebView
+        // 完全失效，每次加载前都全量导出一遍 cookie。
+        // 显式声明走全局存储、启用已有节流；捕获方向（登录、过质询）
+        // 仍是无条件同步，不受节流影响。
+        let webCookieStore: WKWebCookieStoreAdapter = WKWebCookieStoreAdapter(
+            store: configuration.websiteDataStore.httpCookieStore
+        )
         self.cookieSession = NodeSeekCookieSession(
-            webCookieStore: WKWebCookieStoreAdapter(
-                store: configuration.websiteDataStore.httpCookieStore
-            )
+            bridge: CookieBridge(webCookieStore: webCookieStore),
+            webCookieStore: webCookieStore,
+            allowsSyncThrottle: true
         )
         super.init()
         webView.navigationDelegate = self
@@ -467,21 +496,28 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         timeoutTask?.cancel()
         htmlPollingTask?.cancel()
         earlyExitTask?.cancel()
+        idleReleaseTask?.cancel()
     }
 
     /// SPA 页（/fans、/space）缺少可用内容标记，常规挑战轮询会空转
     /// 13 秒才放行；自动化脚本自带校验时由调用方跳过轮询。
     private var skipsChallengePollingForCurrentLoad = false
 
+    /// - Parameter retainsCompletedResponse: 是否把整页响应留在
+    ///   lastCompletedResponse 里。仅动作页需要（预热后复用同一 DOM，
+    ///   且要用整页 HTML 做挑战判定）；普通抓取传 false，
+    ///   resolve 后立即清掉，不常驻整页 HTML。
     func load(
         request: URLRequest,
         timeoutInterval: TimeInterval,
         skipsChallengePolling: Bool = false,
-        earlyExitScript: String? = nil
+        earlyExitScript: String? = nil,
+        retainsCompletedResponse: Bool = false
     ) async throws -> HTMLResponse {
         self.timeoutInterval = timeoutInterval
         skipsChallengePollingForCurrentLoad = skipsChallengePolling
         resetForNextRequest()
+        retainsCompletedResponseForCurrentLoad = retainsCompletedResponse
         initialURL = request.url
         updateDebugOverlayIfNeeded()
         AppLog.info(.webView, "开始加载页面: \(request.url?.absoluteString ?? "nil"), timeout: \(Int(self.timeoutInterval))s")
@@ -896,10 +932,13 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
             forcesPageReload: forcesPageReload
         )
         AppLog.info(.webView, "自动化页面请求已创建: method=\(request.httpMethod ?? "nil"), url=\(pageURL.absoluteString), cachePolicy=\(request.cachePolicy.rawValue), timeout=\(Int(timeoutInterval))s")
+        // 动作页保留整页响应：预热与紧接着的动作要复用同一 DOM，
+        // 复用判定也要用整页 HTML 查挑战。闲置释放会统一清掉。
         return try await load(
             request: request,
             timeoutInterval: timeoutInterval,
-            skipsChallengePolling: skipsChallengePolling
+            skipsChallengePolling: skipsChallengePolling,
+            retainsCompletedResponse: true
         )
     }
 
@@ -943,6 +982,10 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
             return nil
         }
         AppLog.info(.webView, "动作页缓存命中，跳过重新加载: action=\(actionName), url=\(pageURL.absoluteString), htmlLength=\(response.html.count)")
+        // 缓存命中意味着马上要在当前 DOM 上跑动作脚本，
+        // 把闲置释放的计时从现在重新算，避免预热后等了很久才点动作、
+        // 闲置任务在脚本执行中途触发把页面清掉。
+        scheduleIdleRelease()
         return response
     }
 
@@ -1121,13 +1164,49 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
 
         switch result {
         case .success(let response):
-            lastCompletedResponse = response
+            // 普通抓取的整页 HTML 已随返回值交给调用方，这里不再留一份；
+            // 只有动作页保留，供预热后的动作复用（闲置释放时统一清）。
+            lastCompletedResponse = retainsCompletedResponseForCurrentLoad ? response : nil
             AppLogMetrics.shared.record(.webViewPageLoads)
             AppLog.info(.webView, "抓取完成: status=\(response.statusCode), htmlLength=\(response.html.count), finalURL=\(response.finalURL.absoluteString)")
             continuation.resume(returning: response)
         case .failure(let error):
+            lastCompletedResponse = nil
             AppLog.error(.webView, "抓取失败收敛: \(error.localizedDescription)")
             continuation.resume(throwing: error)
+        }
+        scheduleIdleRelease()
+    }
+
+    /// 加载收尾后排一个闲置释放：期间没有新加载，就把页面换成空白页、
+    /// 清掉保留的整页响应；isolated loader 再从注册表移除，
+    /// 让 WebView 本身也能释放（下次取用自动新建）。
+    /// shared loader 是静态单例，只清页面不拆实例。
+    /// 不动 websiteDataStore：cookie 与 Cloudflare 状态都在全局存储里，
+    /// 清页面不影响登录与质询预热，下次加载照常带 cookie。
+    private func scheduleIdleRelease() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idleReleaseIntervalNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            // 新加载开始时 resetForNextRequest 已取消本任务；
+            // 这里再兜底确认没有进行中的加载，避免清掉正在用的页面。
+            guard self.continuation == nil, self.webView.isLoading == false else { return }
+            self.releaseIdlePage()
+        }
+    }
+
+    private func releaseIdlePage() {
+        idleReleaseTask = nil
+        lastCompletedResponse = nil
+        headers = [:]
+        initialURL = nil
+        webView.stopLoading()
+        webView.loadHTMLString("", baseURL: nil)
+        AppLog.info(.webView, "隐藏 WebView 闲置释放页面")
+        if let channel, case .isolated(let id) = channel,
+           Self.isolatedLoaders[id] === self {
+            Self.isolatedLoaders.removeValue(forKey: id)
         }
     }
 
@@ -1489,13 +1568,18 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         timeoutTask?.cancel()
         htmlPollingTask?.cancel()
         earlyExitTask?.cancel()
+        // 新加载开始就取消闲置释放，避免它在 cookie 同步的 await
+        // 间隙触发、把刚要用的页面清掉。
+        idleReleaseTask?.cancel()
         timeoutTask = nil
         htmlPollingTask = nil
         earlyExitTask = nil
+        idleReleaseTask = nil
         navigationCommittedForCurrentLoad = false
         continuation = nil
         initialURL = nil
         lastCompletedResponse = nil
+        retainsCompletedResponseForCurrentLoad = false
         statusCode = 200
         headers = [:]
         completed = false

@@ -11,11 +11,29 @@ import UIKit
 
 @MainActor
 struct SearchViewControllerTests {
-    @Test func defaultServiceUsesHTTPFirstLoadingStrategy() throws {
+    @Test func defaultServiceUsesIsolatedWebViewChannel() throws {
+        // 站内 /search 已 302 到 Google 结果页：搜索直连 WebView 抓取，
+        // 不走 HTTP 主路径加回退的组合。
         let service = SearchViewController.makeDefaultService()
         let htmlClient = try #require(Mirror(reflecting: service).descendant("htmlClient"))
 
-        #expect(String(describing: type(of: htmlClient)).contains("WebViewFallbackHTMLClient"))
+        #expect(String(describing: type(of: htmlClient)).contains("HiddenWebViewHTMLClient"))
+
+        let clientMirror = Mirror(reflecting: htmlClient)
+        func childValue(_ label: String) -> Any? {
+            clientMirror.children.first { $0.label == label }?.value
+        }
+
+        // 独立通道：不与评论提交、投票、签到共用全局请求锁。
+        let channel = try #require(childValue("channel"))
+        #expect(String(describing: channel).hasPrefix("isolated"))
+
+        // 搜索专用超时收紧到 12 秒。
+        let timeoutInterval: TimeInterval = try #require(childValue("timeoutInterval") as? TimeInterval)
+        #expect(timeoutInterval == 12)
+
+        // 不启用提前取数：等整页加载完，避免截断流式渲染的后续结果。
+        #expect(childValue("earlyExitScript") as? String == nil)
     }
 
     @Test func searchControlsUseSingleRowWithCategoryMenu() throws {

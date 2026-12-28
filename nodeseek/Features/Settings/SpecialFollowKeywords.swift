@@ -68,6 +68,11 @@ final class SpecialFollowKeywordStore {
     private let storageKey: String
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    /// 内存缓存：列表每个 cell 都会读 rules，此前每次都 UserDefaults 解码并重建 UIColor。
+    /// 写入口只有 persist，写时同步刷新缓存；cell 构建可能在后台线程，故加锁。
+    private let cacheLock = NSLock()
+    private var cachedKeywords: [SpecialFollowKeyword]?
+    private var cachedRules: [SpecialFollowKeywordRule]?
 
     init(
         userDefaults: UserDefaults = .standard,
@@ -79,8 +84,19 @@ final class SpecialFollowKeywordStore {
     }
 
     var keywords: [SpecialFollowKeyword] {
-        guard let data = userDefaults.data(forKey: storageKey) else { return [] }
-        return (try? decoder.decode([SpecialFollowKeyword].self, from: data)) ?? []
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cachedKeywords {
+            return cachedKeywords
+        }
+        let loaded: [SpecialFollowKeyword]
+        if let data = userDefaults.data(forKey: storageKey) {
+            loaded = (try? decoder.decode([SpecialFollowKeyword].self, from: data)) ?? []
+        } else {
+            loaded = []
+        }
+        cachedKeywords = loaded
+        return loaded
     }
 
     var count: Int {
@@ -88,6 +104,20 @@ final class SpecialFollowKeywordStore {
     }
 
     var rules: [SpecialFollowKeywordRule] {
+        cacheLock.lock()
+        if let cachedRules {
+            cacheLock.unlock()
+            return cachedRules
+        }
+        cacheLock.unlock()
+        let built = Self.makeRules(from: keywords)
+        cacheLock.lock()
+        cachedRules = built
+        cacheLock.unlock()
+        return built
+    }
+
+    private static func makeRules(from keywords: [SpecialFollowKeyword]) -> [SpecialFollowKeywordRule] {
         keywords.compactMap { try? SpecialFollowKeywordRule(keyword: $0.keyword, colorHex: $0.colorHex) }
     }
 
@@ -144,6 +174,10 @@ final class SpecialFollowKeywordStore {
     private func persist(_ keywords: [SpecialFollowKeyword]) {
         guard let data = try? encoder.encode(keywords) else { return }
         userDefaults.set(data, forKey: storageKey)
+        cacheLock.lock()
+        cachedKeywords = keywords
+        cachedRules = Self.makeRules(from: keywords)
+        cacheLock.unlock()
         let postNotification = {
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }

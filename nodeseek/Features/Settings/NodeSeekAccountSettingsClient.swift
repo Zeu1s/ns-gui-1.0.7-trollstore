@@ -54,7 +54,7 @@ final class NodeSeekAccountSettingsClient: NodeSeekAccountSettingsManaging {
     private let cookiePreparer: @Sendable () async -> Void
 
     init(
-        session: URLSession = .shared,
+        session: URLSession = NodeSeekHTTPSession.shared,
         baseURL: URL = NodeSeekSite.baseURL,
         cookiePreparer: @escaping @Sendable () async -> Void = {
             await NodeSeekCookieSession().prepareHTTPLoad()

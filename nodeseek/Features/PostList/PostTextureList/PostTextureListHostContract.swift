@@ -39,6 +39,7 @@ protocol PostTextureListHostPresenterProtocol: AnyObject {
     func toggleSortMode() -> PostListSortMode
     func reloadFirstPage()
     func refreshFirstPageKeepingContent()
+    func refreshFirstPageIfStale()
     func didSelectPost(at index: Int)
     func didRequestRefresh()
     func didRequestFirstPageRetry()

@@ -31,7 +31,7 @@ final class NodeSeekNotificationClient: NodeSeekNotificationClientProtocol {
     private static let cookiePreparationReuseInterval: TimeInterval = 2
 
     init(
-        session: URLSession = .shared,
+        session: URLSession = NodeSeekHTTPSession.shared,
         baseURL: URL = NodeSeekSite.baseURL,
         cookiePreparer: @escaping @Sendable () async -> Void = {
             await NodeSeekNotificationClient.prepareDefaultHTTPLoad()

@@ -100,12 +100,71 @@ final class CookieBridge {
         }
     }
 
+    /// 反向同步（URLSession -> WebView）不做时间节流：登录后紧接着的
+    /// WebView 加载必须立刻拿到新 session，跳过会表现为未登录。
+    /// 改为指纹差分：先读 WebView 现有 cookie，只逐条写入真正变化的项。
+    /// 原来每轮把全部 cookie 逐条 await setCookie，绝大多数是原样重写。
+    ///
+    /// 保守原则：指纹包含所有会影响 cookie 语义的字段（值、域、路径、
+    /// 安全标记、过期、版本等），任一不同就照常写入；只有指纹完全一致
+    /// 才跳过。若 WebView 侧对某字段做了规范化导致指纹恒不相等，
+    /// 结果只是退回原来的全量写入，不会漏写。删除语义不变：
+    /// 源端已过期或已删除的 cookie 不在本轮写入列表里，与原来一致，
+    /// 本函数从不主动删除 WebView 侧 cookie。
     func syncURLSessionCookiesToWebView() async {
         let webCookieStore = resolvedWebCookieStore()
-        let cookies = urlCookieStorage.cookies ?? []
-        for cookie in cookies where isAllowed(cookie) {
+        let cookies: [HTTPCookie] = (urlCookieStorage.cookies ?? []).filter { isAllowed($0) }
+        guard cookies.isEmpty == false else { return }
+
+        let existingCookies: [HTTPCookie] = await webCookieStore.allCookies()
+        var existingFingerprints: [String: String] = [:]
+        for cookie in existingCookies where isAllowed(cookie) {
+            existingFingerprints[Self.cookieIdentityKey(for: cookie)] = Self.cookieFingerprint(for: cookie)
+        }
+
+        for cookie in cookies {
+            let key: String = Self.cookieIdentityKey(for: cookie)
+            if existingFingerprints[key] == Self.cookieFingerprint(for: cookie) {
+                continue
+            }
             await webCookieStore.setCookie(cookie)
         }
+    }
+
+    /// cookie 的身份键：同名、同域、同路径视为同一条。
+    /// 域只做大小写归一（域名大小写不敏感），不去掉前导点——
+    /// 域 cookie 与主机 cookie 的作用域不同，不能当成同一条跳过。
+    private static func cookieIdentityKey(for cookie: HTTPCookie) -> String {
+        "\(cookie.name)\u{1F}\(cookie.domain.lowercased())\u{1F}\(cookie.path)"
+    }
+
+    /// cookie 的内容指纹：任一语义字段变化都必须触发重写。
+    /// 过期时间用原始时间戳参与比较，不做取整，避免把
+    /// 「会话 cookie」与「带过期时间的 cookie」误判为相同。
+    private static func cookieFingerprint(for cookie: HTTPCookie) -> String {
+        let expires: String = cookie.expiresDate.map { String($0.timeIntervalSince1970) } ?? "session"
+        let ports: String = (cookie.portList ?? []).map { $0.stringValue }.joined(separator: ",")
+        return [
+            cookie.name,
+            cookie.value,
+            cookie.domain.lowercased(),
+            cookie.path,
+            cookie.isSecure ? "secure" : "plain",
+            cookie.isHTTPOnly ? "httponly" : "scriptable",
+            expires,
+            String(cookie.version),
+            cookie.comment ?? "",
+            cookie.commentURL?.absoluteString ?? "",
+            ports
+        ].joined(separator: "\u{1F}")
+    }
+
+    /// 记录一次刚刚完成的 WebView -> URLSession 全量同步，
+    /// 让随后 10 秒窗口内的节流型同步直接跳过。
+    /// 只允许走系统全局存储的实例调用（由 NodeSeekCookieSession 按
+    /// allowsSyncThrottle 把关），自定义存储不能污染全局窗口。
+    func markGlobalSyncCompleted() {
+        Self.lastGlobalSyncAt = Date()
     }
 
     func clearSession() async {
