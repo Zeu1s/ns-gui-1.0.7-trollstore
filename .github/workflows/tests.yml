@@ -1,0 +1,42 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: SharedCore tests and build for testing
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Run SharedCore tests
+        run: swift test --skip-update
+
+      - name: Resolve Swift packages
+        run: xcodebuild -resolvePackageDependencies -onlyUsePackageVersionsFromResolvedFile -project nodeseek.xcodeproj -scheme nodeseek
+
+      - name: Build for testing
+        run: |
+          xcodebuild build-for-testing \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -project nodeseek.xcodeproj \
+            -scheme nodeseek \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO
