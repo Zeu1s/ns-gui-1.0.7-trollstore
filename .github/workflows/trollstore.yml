@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "应用版本号，例如 3.0.0"
+        description: "应用版本号，例如 1.1.8"
         required: false
-        default: "3.0.0"
+        default: "1.1.8"
         type: string
       build_number:
         description: "构建号，仅允许数字"
         required: false
-        default: "30"
+        default: "176"
         type: string
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
         run: brew install ldid
 
       - name: Resolve Swift packages
-        run: xcodebuild -resolvePackageDependencies -project nodeseek.xcodeproj -scheme nodeseek
+        run: xcodebuild -resolvePackageDependencies -onlyUsePackageVersionsFromResolvedFile -project nodeseek.xcodeproj -scheme nodeseek
 
       - name: Build unsigned archive
         env:
