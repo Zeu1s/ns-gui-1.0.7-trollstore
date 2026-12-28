@@ -87,11 +87,22 @@ final class RecentVisitedPostCell: UITableViewCell {
         avatarImageView.image = UIImage(systemName: "person.crop.square.fill")
         titleLabel.text = nil
         visitedLabel.text = nil
+        backgroundColor = .clear
     }
 
     func configure(record: VisitedPostRecord, visitedText: String) {
         representedPostID = record.postID
-        titleLabel.text = record.title
+        // 历史行自己只有标题和 ID，判断不了帖子还在不在；查本地私有登记表，
+        // 不为每一行再发一次详情请求。
+        let isPrivatePost = PrivatePostRegistry.isPrivate(postID: record.postID)
+        titleLabel.attributedText = PrivatePostRowStyle.decorate(
+            title: NSAttributedString(
+                string: record.title,
+                attributes: [.font: titleLabel.font, .foregroundColor: titleLabel.textColor]
+            ),
+            isPrivate: isPrivatePost
+        )
+        backgroundColor = isPrivatePost ? PrivatePostRowStyle.rowBackgroundColor : .clear
         visitedLabel.text = visitedText
         ImageLoad.url(record.avatarURL)
             .toAvatar(requestID: record.postID)

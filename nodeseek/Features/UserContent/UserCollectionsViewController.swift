@@ -421,7 +421,7 @@ extension UserCollectionsViewController: ASTableDataSource {
 extension UserCollectionsViewController: ASTableDelegate {
     func tableNode(_ tableNode: ASTableNode, didSelectRowAt indexPath: IndexPath) {
         guard displayMode == .content, records.indices.contains(indexPath.row) else { return }
-        tableNode.deselectRow(at: indexPath, animated: true)
+        tableNode.view.deselectRow(at: indexPath, animated: true)  // 见 PostTextureListView 同名改动，避开 ASTableNode 的同步等待
         openRecord(records[indexPath.row])
     }
 

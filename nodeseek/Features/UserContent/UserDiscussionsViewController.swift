@@ -20,7 +20,8 @@ final class UserDiscussionsViewController: UIViewController {
     private let requestedUserID: Int?
     private var records: [UserDiscussionRecord] = []
     private var resolvedPostSummaries: [Int: PostSummary] = [:]
-    private var summaryRefreshGeneration = 0
+    /// 已经在补元数据的帖子，避免同一行被反复触发（与收藏页同一模式）。
+    private var summaryRequests: Set<Int> = []
     private var displayMode: UserContentDisplayMode = .content
     private var uid: Int?
     private var nextPage = 2
@@ -165,7 +166,6 @@ final class UserDiscussionsViewController: UIViewController {
         shouldStreamContentAppearance = true
         tableNode.reloadData()
         streamVisibleRowsIfNeeded()
-        refreshPostSummaries(for: records)
     }
 
     private func finishLoadMore(records loaded: [UserDiscussionRecord], page: Int) {
@@ -186,14 +186,12 @@ final class UserDiscussionsViewController: UIViewController {
         tableNode.performBatch(animated: false) { [weak self] in
             self?.tableNode.insertRows(at: indexPaths, with: .none)
         }
-        refreshPostSummaries(for: Array(records[oldCount..<newCount]))
     }
 
     private func showSkeleton() {
         displayMode = .skeleton
         records = []
         resolvedPostSummaries.removeAll()
-        summaryRefreshGeneration += 1
         errorView.isHidden = true
         footerView.stopAnimating()
         tableNode.reloadData()
@@ -288,52 +286,32 @@ final class UserDiscussionsViewController: UIViewController {
         )
     }
 
-    private func refreshPostSummaries(for candidates: [UserDiscussionRecord]) {
-        guard candidates.isEmpty == false else { return }
-        summaryRefreshGeneration += 1
-        let generation = summaryRefreshGeneration
-        var cachedViewCounts: [Int: Int] = [:]
-        var cachedReplyCounts: [Int: Int] = [:]
-        for record in candidates {
-            let cached = visitedStore.record(forPostID: "\(record.postID)")
-            cachedViewCounts[record.postID] = max(cachedViewCounts[record.postID] ?? 0, cached?.viewCount ?? 0)
-            cachedReplyCounts[record.postID] = max(cachedReplyCounts[record.postID] ?? 0, cached?.replyCount ?? 0)
-        }
+    /// 按需补抓：行真正要显示时才请求这一帖的详情元数据，补好一行就只刷新这一行。
+    /// 此前是整页全部记录一起补、全部补完才统一上屏——串行排速下排在最后的帖子
+    /// 要等十几秒，第一屏也跟着看不到任何更新；收藏页实测同款问题后已改按需
+    /// （63 帖 73 次请求、队列 18 深、单条最长 40.8 秒 → 一屏约 8 行），这里对齐。
+    private func requestSummaryIfNeeded(for record: UserDiscussionRecord) {
+        guard displayMode == .content,
+              resolvedPostSummaries[record.postID] == nil,
+              summaryRequests.contains(record.postID) == false else { return }
+        summaryRequests.insert(record.postID)
+        let cached = visitedStore.record(forPostID: "\(record.postID)")
+        let fallbackViewCount = max(record.viewCount ?? 0, cached?.viewCount ?? 0)
+        let fallbackReplyCount = max(record.replyCount ?? 0, cached?.replyCount ?? 0)
         Task { [weak self] in
-            var refreshed: [Int: PostSummary] = [:]
-            var start = 0
-            while start < candidates.count {
-                let end = min(start + 4, candidates.count)
-                let batch = Array(candidates[start..<end])
-                await withTaskGroup(of: (Int, PostSummary?).self) { group in
-                    for record in batch {
-                        group.addTask {
-                            let summary = await PostSummaryResolver.shared.resolveHistoryMetadata(
-                                postID: "\(record.postID)",
-                                title: record.title,
-                                fallbackViewCount: max(record.viewCount ?? 0, cachedViewCounts[record.postID] ?? 0),
-                                fallbackReplyCount: max(record.replyCount ?? 0, cachedReplyCounts[record.postID] ?? 0)
-                            )
-                            return (record.postID, summary)
-                        }
-                    }
-                    for await (postID, summary) in group {
-                        if let summary {
-                            refreshed[postID] = summary
-                        }
-                    }
-                }
-                start = end
-            }
+            let summary = await PostSummaryResolver.shared.resolveHistoryMetadata(
+                postID: "\(record.postID)",
+                title: record.title,
+                fallbackViewCount: fallbackViewCount,
+                fallbackReplyCount: fallbackReplyCount
+            )
             await MainActor.run { [weak self] in
-                guard let self,
-                      self.summaryRefreshGeneration == generation,
-                      self.displayMode == .content else { return }
-                let relevantIDs = Set(self.records.map(\.postID))
-                let applicable = refreshed.filter { relevantIDs.contains($0.key) }
-                guard applicable.isEmpty == false else { return }
-                self.resolvedPostSummaries.merge(applicable) { _, new in new }
-                self.tableNode.reloadData()
+                guard let self else { return }
+                self.summaryRequests.remove(record.postID)
+                guard self.displayMode == .content, let summary else { return }
+                self.resolvedPostSummaries[record.postID] = summary
+                guard let row = self.records.firstIndex(where: { $0.postID == record.postID }) else { return }
+                self.tableNode.reloadRows(at: [IndexPath(row: row, section: 0)], with: .none)
             }
         }
     }
@@ -381,6 +359,9 @@ extension UserDiscussionsViewController: ASTableDataSource {
         case .content:
             let record = records[indexPath.row]
             let post = postSummary(for: record)
+            DispatchQueue.main.async { [weak self] in
+                self?.requestSummaryIfNeeded(for: record)
+            }
             return {
                 UserDiscussionCellNode(
                     record: record,

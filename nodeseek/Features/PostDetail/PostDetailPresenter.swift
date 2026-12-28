@@ -331,9 +331,9 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
         interactor.loadPostDetail(page: latestPage)
     }
 
-    func didTapSendReply(content: String) {
+    func didTapSendReply(content: String, editCommentID: String? = nil) {
         let startedAt = Date()
-        AppLog.info(.postDetail, "Presenter 收到发送回复: contentLength=\(content.count), isSubmittingReply=\(isSubmittingReply), currentPage=\(currentPage), isLastPage=\(currentDetail?.isLastPage == true)")
+        AppLog.info(.postDetail, "Presenter 收到发送回复: contentLength=\(content.count), editCommentID=\(editCommentID ?? "nil"), isSubmittingReply=\(isSubmittingReply), currentPage=\(currentPage), isLastPage=\(currentDetail?.isLastPage == true)")
         guard isSubmittingReply == false else {
             AppLog.warning(.postDetail, "Presenter 忽略发送回复: 已在提交中, elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
             return
@@ -351,7 +351,7 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
         view?.setReplySubmitting(true)
         AppLog.info(.postDetail, "Presenter 设置回复提交状态=true 后，准备调用 interactor: normalizedLength=\(normalizedContent.count), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
         view?.snapshotReadingPosition()
-        interactor.submitReply(content: normalizedContent)
+        interactor.submitReply(content: normalizedContent, editCommentID: editCommentID)
     }
 
     func didTapVote(optionIDs: [String]) {
@@ -499,6 +499,16 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
             avatarURL: detail.avatarURL
         )
         visitedStore.markVisited(post: post, visitedAt: Date())
+        markNotificationsRead(forPostID: detail.id)
+    }
+
+    /// 用户确实把这个帖子打开了，就等于读完了指向它的未读通知。
+    /// 站点只在通知列表里点过才算已读，所以不补这一步角标会一直挂着。
+    private func markNotificationsRead(forPostID postID: String) {
+        guard let numericPostID = Int(postID) else { return }
+        Task { @MainActor in
+            await NodeSeekNotificationPrefetcher.shared.markNotificationsRead(forPostID: numericPostID)
+        }
     }
 
     private func applyFavoriteState(isCollected: Bool, response: PostCollectionResponse) {
@@ -1053,9 +1063,11 @@ extension PostDetailPresenter: PostDetailInteractorOutput {
             replyRefreshTracking = nil
             return
         }
-        if error.contains("不存在") {
-            // 已删除/私有化/无效页码：重试无意义，直接给返回。
-            view?.showPostUnavailable(message: error)
+        let isPrivatePost = error.contains("设为私有")
+        if error.contains("不存在") || isPrivatePost {
+            // 站点没有删除帖子的功能，"打不开"绝大多数是作者设了私有。
+            // 重试对这两种都没有意义，直接给返回。
+            view?.showPostUnavailable(message: error, isPrivate: isPrivatePost)
             return
         }
         view?.showError(message: error)
@@ -1075,7 +1087,7 @@ extension PostDetailPresenter: PostDetailInteractorOutput {
     }
 
     func didSubmitReply(_ response: PostDetailSubmitReplyResponse) {
-        AppLog.info(.postDetail, "Presenter 收到回复提交成功: message=\(response.message ?? "nil"), currentPage=\(currentPage), isLastPage=\(currentDetail?.isLastPage == true)")
+        AppLog.info(.postDetail, "Presenter 收到回复提交成功: message=\(response.message ?? "nil"), isCommentEdit=\(response.isCommentEdit), currentPage=\(currentPage), isLastPage=\(currentDetail?.isLastPage == true)")
         isSubmittingReply = false
         AppLog.info(.postDetail, "Presenter 设置回复提交状态=false 前: success")
         view?.setReplySubmitting(false)
@@ -1090,7 +1102,7 @@ extension PostDetailPresenter: PostDetailInteractorOutput {
         if let responseMessage, responseMessage.isEmpty == false {
             toastMessage = responseMessage
         } else {
-            toastMessage = "评论已发布"
+            toastMessage = response.isCommentEdit ? "评论已更新" : "评论已发布"
         }
         view?.showToast(message: toastMessage)
         scheduleReplyRefreshAfterSubmission(destinationPage: max(1, currentPage))

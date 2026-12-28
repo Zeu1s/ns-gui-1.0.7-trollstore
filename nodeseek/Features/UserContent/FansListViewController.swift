@@ -55,6 +55,11 @@ final class FansListViewController: UIViewController {
         self.init(kind: .fans, uid: uid, isSelfProfile: isSelfProfile)
     }
 
+    /// 个人页"关注"那一格直接开到这里，省得用户进来再点一次分段。
+    convenience init(followsOf uid: Int, isSelfProfile: Bool = false) {
+        self.init(kind: .follows, uid: uid, isSelfProfile: isSelfProfile)
+    }
+
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }

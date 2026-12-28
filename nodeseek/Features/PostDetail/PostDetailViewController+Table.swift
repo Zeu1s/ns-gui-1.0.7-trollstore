@@ -129,6 +129,8 @@ extension PostDetailViewController: ASTableDataSource, ASTableDelegate {
         context: PostDetailActionConfirmationContext,
         onConfirm: @escaping @MainActor () -> Void
     ) {
+        // 点赞/鸡腿/反对（正文和楼层都算）＝"有动作"，悬浮块当场收回。
+        noteFloatingUserAction("表情动作")
         guard isAlreadyApplied == false else {
             onConfirm()
             return
@@ -370,7 +372,8 @@ extension PostDetailViewController: ASTableDataSource, ASTableDelegate {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        handleFloatingControlsScrollActivity(scrollView)
+        // 滚动就是"有动作"：弹出态下当场收回；停靠态什么都不做（透明度不再随滑动变化）。
+        noteFloatingUserAction("滚动列表")
         updateNavigationAuthorVisibility(contentOffsetY: scrollView.contentOffset.y, animated: true)
         requestNextCommentPageIfNeeded(whileScrolling: scrollView)
     }

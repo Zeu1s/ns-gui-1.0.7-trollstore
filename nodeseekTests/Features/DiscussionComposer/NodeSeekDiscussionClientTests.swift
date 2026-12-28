@@ -33,6 +33,9 @@ struct NodeSeekDiscussionClientTests {
         #expect(request.httpMethod == "POST")
         #expect(request.value(forHTTPHeaderField: "Referer") == "https://www.nodeseek.com/new-discussion")
         #expect(request.value(forHTTPHeaderField: "csrf-token")?.count == 16)
+        // 缺 Origin 时站点风控直接 403 high risk action，浏览器发 POST 时必然自带
+        #expect(request.value(forHTTPHeaderField: "Origin") == "https://www.nodeseek.com")
+        #expect(request.value(forHTTPHeaderField: "X-Requested-With") == "XMLHttpRequest")
         let body = try #require(request.httpBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         #expect(json["title"] as? String == "原生发帖")

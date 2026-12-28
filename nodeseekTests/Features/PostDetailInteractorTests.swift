@@ -198,6 +198,34 @@ struct PostDetailInteractorTests {
         #expect(presenter.submitReplyErrorMessage == nil)
     }
 
+    @Test func submitReplyWithEditCommentIDUsesEditEndpointAndKeepsRawText() async throws {
+        let automation = SpyCommentSubmissionAutomation(response: CommentAutomationResponse(
+            ok: true,
+            statusCode: 200,
+            message: "修改成功",
+            reason: "submitted"
+        ))
+        let presenter = SpyPostDetailInteractorOutput()
+        let post = Self.makePost()
+        let interactor = PostDetailInteractor(
+            post: post,
+            service: Self.makeUnusedService(),
+            commentSubmitter: NodeSeekCommentSubmitter(automation: automation),
+            sessionStore: NodeSeekSessionStore()
+        )
+        interactor.presenter = presenter
+
+        interactor.submitReply(content: " :xhj001: 改过的楼层", editCommentID: "9835758")
+        await waitForInteractorCallbacks()
+
+        // 走编辑就绝不能再发一条新评论。
+        #expect(automation.submittedPostID == nil)
+        #expect(automation.submittedEditCommentID == 9835758)
+        #expect(automation.submittedContent == " :xhj001: 改过的楼层")
+        #expect(presenter.didSubmitReplyCount == 1)
+        #expect(presenter.submitReplyResponse == PostDetailSubmitReplyResponse(message: "修改成功", isCommentEdit: true))
+    }
+
     @Test func submitReplyReportsMissingPost() async throws {
         let presenter = SpyPostDetailInteractorOutput()
         let interactor = PostDetailInteractor(
@@ -650,6 +678,7 @@ private final class SpyPostDetailActionPagePreparer: PostDetailActionPagePrepari
 private final class SpyCommentSubmissionAutomation: CommentSubmissionAutomating {
     private let response: CommentAutomationResponse
     private(set) var submittedPostID: Int?
+    private(set) var submittedEditCommentID: Int?
     private(set) var submittedContent: String?
     private(set) var submittedReferer: URL?
 
@@ -659,6 +688,13 @@ private final class SpyCommentSubmissionAutomation: CommentSubmissionAutomating 
 
     func submitComment(postID: Int, content: String, referer: URL) async throws -> CommentAutomationResponse {
         submittedPostID = postID
+        submittedContent = content
+        submittedReferer = referer
+        return response
+    }
+
+    func submitCommentEdit(commentID: Int, content: String, referer: URL) async throws -> CommentAutomationResponse {
+        submittedEditCommentID = commentID
         submittedContent = content
         submittedReferer = referer
         return response

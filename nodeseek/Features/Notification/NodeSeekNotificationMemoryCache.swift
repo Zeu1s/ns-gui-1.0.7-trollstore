@@ -409,9 +409,18 @@ final class NodeSeekNotificationMemoryCache {
 
     /// 任何要上角标的计数都先过这里：本地列表用来压低服务器可能滞后的计数
     /// （服务端已读提交是异步 WebView，经常回写慢）。三个发布入口都必须走。
+    ///
+    /// 还有一道"没数据就不许亮"的门：某一份列表还没落地时，那个标签页**只**有服务器
+    /// 那一个数字可依，而服务器这个数在实测里会长期挂着一条私信列表里根本不存在的
+    /// 未读（`unread-count` 报 message:1，`message/list` 的 50 条会话全部 `viewed:1`，
+    /// 站点页眉自己也画成"通知 1"）。所以那种情况下这一页按 0 处理，等列表落地再渲染。
     func badgeReadyUnreadCount(_ remoteCount: NodeSeekNotificationUnreadCount, ownerID: Int?) -> NodeSeekNotificationUnreadCount {
-        guard prepare(for: ownerID) else { return remoteCount }
-        return reconciledUnreadCount(remoteCount)
+        guard prepare(for: ownerID) else { return .zero }
+        var reconciled = reconciledUnreadCount(remoteCount)
+        if atMeRecords == nil { reconciled.setCount(0, for: .atMe) }
+        if replyRecords == nil { reconciled.setCount(0, for: .reply) }
+        if messageRecords == nil { reconciled.setCount(0, for: .message) }
+        return reconciled
     }
 
     private func prepare(for ownerID: Int?) -> Bool {
@@ -633,6 +642,71 @@ final class NodeSeekNotificationPrefetcher {
         }
     }
 
+    /// 打开某个帖子时，把指向这个帖子的未读 @我 / 回复主题 通知标记为已读。
+    /// 站点只认"有没有在通知列表里点过"，用户已经在帖子里读过那条回复时角标照样亮着，
+    /// 非得再进消息页点一遍才消。私信不算：私信没读就是没读，不能替用户承认。
+    func markNotificationsRead(forPostID postID: Int) async {
+        guard let account = await currentAccountStore.snapshot()?.account,
+              account.isLoggedIn,
+              let ownerID = account.nodeSeekUID,
+              let snapshot = NodeSeekNotificationMemoryCache.shared.snapshot(for: ownerID) else {
+            return
+        }
+        var nextCount = snapshot.unreadCount
+        var markedTabCount = 0
+        var hasFailedSubmission = false
+
+        for tab in [NodeSeekNotificationTab.atMe, .reply] {
+            let records: [NodeSeekNotificationRecord]?
+            switch tab {
+            case .atMe: records = snapshot.atMeRecords
+            case .reply: records = snapshot.replyRecords
+            case .message: records = nil
+            }
+            guard let records else { continue }
+            let matchedRecords = records.filter { $0.postID == postID && $0.isViewed == false }
+            let matchedIDs = matchedRecords.map(\.id)
+            guard matchedIDs.isEmpty == false else { continue }
+            // 一条通知可能代表多条未读（同一楼被 @ 多次时服务端给 unreadCount），
+            // 归零的量要按 displayUnreadCount 累加，和消息页标记已读的算法一致。
+            let consumedUnreadCount = matchedRecords.reduce(0) { $0 + $1.displayUnreadCount }
+
+            let matchedSet = Set(matchedIDs)
+            NodeSeekNotificationReadStateStore.shared.markViewed(ids: matchedIDs, tab: tab, ownerID: ownerID)
+            var updatedRecords = records
+            for index in updatedRecords.indices where matchedSet.contains(updatedRecords[index].id) {
+                updatedRecords[index].markViewed()
+            }
+            NodeSeekNotificationMemoryCache.shared.store(records: updatedRecords, for: tab, ownerID: ownerID)
+            nextCount?.decrement(for: tab, by: consumedUnreadCount)
+            markedTabCount += 1
+            AppLog.info(
+                .account,
+                "打开帖子自动标记通知已读: tab=\(tab.title), postID=\(postID), 条数=\(matchedIDs.count)"
+            )
+            do {
+                try await client.markViewed(ids: matchedIDs, tab: tab)
+            } catch {
+                hasFailedSubmission = true
+                // 本地已经记上，服务端提交失败时下一轮由本地已读账本继续对齐。
+                AppLog.debug(.account, "打开帖子标记通知已读提交延后: \(error.localizedDescription)")
+            }
+        }
+        guard markedTabCount > 0, var count = nextCount else { return }
+
+        if hasFailedSubmission == false {
+            // 提交都成功了就用服务端权威值收尾；服务端回写慢时，
+            // store 内部按本地列表取小的纠偏仍然压住旧值。
+            AppLog.info(.account, "通知计数拉取来源=打开帖子标记已读")
+            if let remoteCount = try? await client.loadUnreadCount() {
+                count = remoteCount
+            }
+        }
+        NodeSeekNotificationUnreadCountEvent.post(
+            NodeSeekNotificationMemoryCache.shared.store(unreadCount: count, ownerID: ownerID) ?? count
+        )
+    }
+
     private func refreshCachedNotifications() async {
         guard let snapshot = await currentAccountStore.snapshot(),
               snapshot.account.isLoggedIn,
@@ -664,6 +738,7 @@ final class NodeSeekNotificationPrefetcher {
         startContentEnrichment(for: cachedAtMeRecords, tab: .atMe, ownerID: ownerID)
 
         // @我成功返回后才开始后两个请求，避免首屏内容被并发网络请求拖慢。
+        AppLog.info(.account, "通知计数拉取来源=预取轮次")
         async let replyRecords = client.loadReplies()
         async let messageRecords = client.loadMessageConversations()
         async let unreadCount = client.loadUnreadCount()

@@ -213,26 +213,37 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
         levelDaysBadgeNode.style.flexShrink = 0
         metadataNode.style.flexShrink = 1
 
-        let identityStack = ASStackLayoutSpec.horizontal()
-        identityStack.spacing = 5
-        identityStack.alignItems = .center
+        let identityLine = ASStackLayoutSpec.horizontal()
+        identityLine.spacing = 5
+        identityLine.alignItems = .center
         var identityChildren: [ASLayoutElement] = []
         if hasDisplayableAuthor {
             identityChildren.append(authorButtonNode)
             identityChildren.append(contentsOf: authorBadgeNodes)
             identityChildren.append(levelDaysBadgeNode)
         }
-        if Self.metadataText(for: content).isEmpty == false {
-            identityChildren.append(metadataNode)
+        identityLine.children = identityChildren
+        identityLine.style.flexShrink = 1
+        identityLine.style.flexGrow = 1
+
+        // 时间、编辑时间、板块原来和作者名挤在同一行，宽度不够就折行，折出来的
+        // 第二行从头像下方开始，读起来是断的。改成固定两行：第一行作者+徽章+等级，
+        // 第二行整条元信息（文字一字不缩，只是换行不再受作者名挤占）。
+        let identityBlock: ASLayoutSpec
+        if Self.metadataText(for: content).isEmpty {
+            identityBlock = identityLine
+        } else {
+            let identityColumn = ASStackLayoutSpec.vertical()
+            identityColumn.spacing = 2
+            identityColumn.alignItems = .stretch
+            identityColumn.children = [identityLine, metadataNode]
+            identityBlock = identityColumn
         }
-        identityStack.children = identityChildren
-        identityStack.style.flexShrink = 1
-        identityStack.style.flexGrow = 1
 
         let authorStack = ASStackLayoutSpec.horizontal()
         authorStack.spacing = PostDetailContentLayout.avatarSpacing
         authorStack.alignItems = .center
-        authorStack.children = hasDisplayableAuthor ? [avatarNode, identityStack] : [identityStack]
+        authorStack.children = hasDisplayableAuthor ? [avatarNode, identityBlock] : [identityBlock]
 
         let stack = ASStackLayoutSpec.vertical()
         stack.spacing = Layout.verticalSpacing
@@ -674,9 +685,8 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
     }
 
     private static func metadataText(for content: PostDetailHeaderContent) -> String {
-        let metadata = content.metadataText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard metadata.isEmpty == false else { return "" }
-        return AuthorDisplayPolicy.isDisplayable(content.authorName) ? "· \(metadata)" : metadata
+        // 元信息现在独占一行，不再需要行首那个把两段粘在一起的 "· "。
+        content.metadataText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     var debugFooterActionAccessibilityLabels: [String] {

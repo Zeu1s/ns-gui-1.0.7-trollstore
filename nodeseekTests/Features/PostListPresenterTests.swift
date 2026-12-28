@@ -36,69 +36,15 @@ struct PostListPresenterTests {
         #expect(view.selectedCategory == .all)
     }
 
-    @Test func notificationUnreadBadgeRefreshesOnEveryForegroundAndForcedReadEvent() async throws {
+    /// 角标的取数已经收给 `NodeSeekNotificationPrefetcher` 一个出口，
+    /// presenter 不再自己发请求，只把事件里的数字画出来。
+    @Test func notificationUnreadCountUpdateRendersBadgeFromEvent() {
         let view = SpyPostListView()
-        let notificationInteractor = StubNotificationUnreadCountInteractor(
-            unreadCount: NodeSeekNotificationUnreadCount(message: 0, atMe: 1, reply: 0, all: 1)
-        )
-        var now = Date(timeIntervalSince1970: 1_000)
-        let presenter = makePresenter(
-            view: view,
-            notificationUnreadCountInteractor: notificationInteractor,
-            currentDateProvider: { now }
-        )
-
-        presenter.viewWillAppear()
-
-        try await waitUntil {
-            view.notificationUnreadBadgeStates.last == true
-        }
-        var loadCount = await notificationInteractor.loadUnreadCountCallCount()
-        #expect(loadCount == 1)
-
-        presenter.viewWillAppear()
-        presenter.didEnterForeground()
-        try await Task.sleep(nanoseconds: 100_000_000)
-        loadCount = await notificationInteractor.loadUnreadCountCallCount()
-        #expect(loadCount == 2)
-
-        await notificationInteractor.setUnreadCount(.zero)
-        presenter.didReceiveNotificationReadStateChange()
-
-        try await waitUntil {
-            view.notificationUnreadBadgeStates.last == false
-        }
-        loadCount = await notificationInteractor.loadUnreadCountCallCount()
-        #expect(loadCount == 3)
-
-        now = now.addingTimeInterval(11)
-        await notificationInteractor.setUnreadCount(
-            NodeSeekNotificationUnreadCount(message: 1, atMe: 0, reply: 0, all: 1)
-        )
-        presenter.didEnterForeground()
-
-        try await waitUntil {
-            view.notificationUnreadBadgeStates.last == true
-        }
-        loadCount = await notificationInteractor.loadUnreadCountCallCount()
-        #expect(loadCount == 4)
-    }
-
-    @Test func notificationUnreadCountUpdateRendersBadgeWithoutCallingInteractor() async {
-        let view = SpyPostListView()
-        let notificationInteractor = StubNotificationUnreadCountInteractor(
-            unreadCount: NodeSeekNotificationUnreadCount(message: 0, atMe: 1, reply: 0, all: 1)
-        )
-        let presenter = makePresenter(
-            view: view,
-            notificationUnreadCountInteractor: notificationInteractor
-        )
+        let presenter = makePresenter(view: view)
 
         presenter.didReceiveNotificationUnreadCountUpdate(.zero)
 
         #expect(view.notificationUnreadBadgeStates.last == false)
-        let loadCount = await notificationInteractor.loadUnreadCountCallCount()
-        #expect(loadCount == 0)
     }
 
     @Test func categoryPreferenceChangeKeepsCurrentCategoryWhenStillVisible() {
@@ -372,17 +318,13 @@ private func makePresenter(
     view: SpyPostListView? = nil,
     router: SpyPostListRouter? = nil,
     visitedStore: VisitedPostStoreProtocol = EmptyVisitedPostStore(),
-    categoryPreferenceStore: PostCategoryPreferenceStore = makeCategoryPreferenceStore(),
-    notificationUnreadCountInteractor: PostListNotificationUnreadCountInteractorProtocol? = nil,
-    currentDateProvider: @escaping () -> Date = Date.init
+    categoryPreferenceStore: PostCategoryPreferenceStore = makeCategoryPreferenceStore()
 ) -> PostListPresenter {
     let router = router ?? SpyPostListRouter()
     let presenter = PostListPresenter(
         router: router,
         visitedStore: visitedStore,
-        categoryPreferenceStore: categoryPreferenceStore,
-        notificationUnreadCountInteractor: notificationUnreadCountInteractor,
-        currentDateProvider: currentDateProvider
+        categoryPreferenceStore: categoryPreferenceStore
     )
     if let view {
         presenter.setView(view)
@@ -465,31 +407,6 @@ private final class FakeVisitedPostStore: VisitedPostStoreProtocol {
     }
 
     func clearAll() {
-    }
-}
-
-private actor StubNotificationUnreadCountInteractor: PostListNotificationUnreadCountInteractorProtocol {
-    private var unreadCount: NodeSeekNotificationUnreadCount?
-    private var unreadCountLoadCount = 0
-
-    init(unreadCount: NodeSeekNotificationUnreadCount? = .zero) {
-        self.unreadCount = unreadCount
-    }
-
-    func setUnreadCount(_ unreadCount: NodeSeekNotificationUnreadCount?) {
-        self.unreadCount = unreadCount
-    }
-
-    func loadUnreadCountCallCount() -> Int {
-        unreadCountLoadCount
-    }
-
-    func loadUnreadCount() async throws -> NodeSeekNotificationUnreadCount {
-        unreadCountLoadCount += 1
-        guard let unreadCount else {
-            throw URLError(.notConnectedToInternet)
-        }
-        return unreadCount
     }
 }
 

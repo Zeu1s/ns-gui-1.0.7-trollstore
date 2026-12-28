@@ -9,6 +9,9 @@ import CryptoKit
 import Foundation
 
 struct DetailImageCacheFiles {
+    /// 缩略图缓存上限。缩略图单张小但数量多，同样需要封顶。
+    static let maximumThumbnailBytes = 100 * 1024 * 1024
+
     let cacheDirectory: URL
 
     var thumbnailCacheDirectory: URL {
@@ -45,6 +48,13 @@ struct DetailImageCacheFiles {
             withIntermediateDirectories: true
         )
         try data.write(to: url, options: [.atomic])
+        if url.path.hasPrefix(thumbnailCacheDirectory.path),
+           thumbnailByteSize() > Self.maximumThumbnailBytes {
+            DiskCacheEviction.enforceLimit(
+                directory: thumbnailCacheDirectory,
+                maxBytes: Self.maximumThumbnailBytes
+            )
+        }
     }
 
     private func cacheKey(for imageURL: URL) -> String {

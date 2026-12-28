@@ -12,6 +12,7 @@ final class FloatingControlContainerView: UIView, FloatingViewProtocol, Floating
 
     var onAdsorbedEdgeChanged: ((FloatingAdsorbableEdges) -> Void)?
     var onDragBegan: (() -> Void)?
+    var onDragEnded: (() -> Void)?
 
     private let positionStorageKey: String?
     private let positionStore: FloatingControlPositionStoring
@@ -105,6 +106,7 @@ final class FloatingControlContainerView: UIView, FloatingViewProtocol, Floating
     func floatingViewDidEndDragging(panGestureRecognizer: UIPanGestureRecognizer) {
         notifyCurrentHorizontalEdge()
         saveCurrentPosition()
+        onDragEnded?()
     }
 
     func floatingViewDidMove(panGestureRecognizer: UIPanGestureRecognizer) {

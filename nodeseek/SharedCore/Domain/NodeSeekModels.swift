@@ -131,6 +131,11 @@ nonisolated struct PostDetail: Equatable, Sendable {
     let isFavoriteCollected: Bool
     let isRestricted: Bool
     let vote: PostVote?
+    /// 服务端原始 HTML 里是否出现投票挂载点（vote-editor-mount）。
+    /// 没有挂载点就不可能有投票，详情页据此跳过投票状态的 WebView 整页读取；
+    /// 挂载点几乎每帖都有（模板自带），所以这只是兜底判据，真正的分流靠
+    /// 解析器是否已经从 HTML 里读出完整投票（见 PostDetailInteractor）。
+    let hasVoteMountMarker: Bool
     let comments: [Comment]
     let page: Int
     let pagination: PostDetailPagination?
@@ -159,6 +164,7 @@ nonisolated struct PostDetail: Equatable, Sendable {
         isFavoriteCollected: Bool = false,
         isRestricted: Bool = false,
         vote: PostVote? = nil,
+        hasVoteMountMarker: Bool = false,
         comments: [Comment],
         page: Int = 1,
         pagination: PostDetailPagination? = nil,
@@ -186,6 +192,7 @@ nonisolated struct PostDetail: Equatable, Sendable {
         self.isFavoriteCollected = isFavoriteCollected
         self.isRestricted = isRestricted
         self.vote = vote
+        self.hasVoteMountMarker = hasVoteMountMarker
         self.comments = comments
         self.page = max(1, page)
         self.pagination = pagination
@@ -491,6 +498,9 @@ nonisolated struct Comment: Equatable, Sendable {
     let isChickenLegClicked: Bool
     let opposeCount: Int?
     let isOpposeClicked: Bool
+    /// 站点内联 postData 里的原文（markdown 字面量）。编辑评论时用它预填，
+    /// 否则贴纸 `:xhj001:`、图片 `![image](…)` 会在保存时被纯文本覆盖掉。
+    let sourceMarkdown: String?
 
     init(
         id: String,
@@ -513,7 +523,8 @@ nonisolated struct Comment: Equatable, Sendable {
         chickenLegCount: Int? = nil,
         isChickenLegClicked: Bool = false,
         opposeCount: Int? = nil,
-        isOpposeClicked: Bool = false
+        isOpposeClicked: Bool = false,
+        sourceMarkdown: String? = nil
     ) {
         self.id = id
         self.anchorID = anchorID
@@ -536,6 +547,7 @@ nonisolated struct Comment: Equatable, Sendable {
         self.isChickenLegClicked = isChickenLegClicked
         self.opposeCount = opposeCount
         self.isOpposeClicked = isOpposeClicked
+        self.sourceMarkdown = sourceMarkdown
     }
 
     /// 站点的编辑时间，来自 `span.date-updated`。
@@ -565,7 +577,8 @@ nonisolated struct Comment: Equatable, Sendable {
             chickenLegCount: chickenLegCount,
             isChickenLegClicked: isChickenLegClicked,
             opposeCount: opposeCount,
-            isOpposeClicked: isOpposeClicked
+            isOpposeClicked: isOpposeClicked,
+            sourceMarkdown: sourceMarkdown
         )
     }
 
@@ -591,7 +604,8 @@ nonisolated struct Comment: Equatable, Sendable {
             chickenLegCount: count,
             isChickenLegClicked: isClicked,
             opposeCount: opposeCount,
-            isOpposeClicked: isOpposeClicked
+            isOpposeClicked: isOpposeClicked,
+            sourceMarkdown: sourceMarkdown
         )
     }
 
@@ -617,7 +631,8 @@ nonisolated struct Comment: Equatable, Sendable {
             chickenLegCount: chickenLegCount,
             isChickenLegClicked: isChickenLegClicked,
             opposeCount: count,
-            isOpposeClicked: isClicked
+            isOpposeClicked: isClicked,
+            sourceMarkdown: sourceMarkdown
         )
     }
 }

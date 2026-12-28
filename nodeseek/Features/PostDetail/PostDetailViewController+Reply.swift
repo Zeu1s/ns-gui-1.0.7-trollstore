@@ -12,6 +12,7 @@ extension PostDetailViewController {
     @objc
     func replyButtonTapped() {
         AppLog.info(.postDetail, "回复入口点击: source=floatingReplyButton, editorHidden=\(replyEditorContainer.isHidden), displayMode=\(displayMode), showsReplyEntry=\(showsReplyEntry)")
+        noteFloatingUserAction("点回帖键")
         ensureNodeSeekLoggedIn(context: "openReplyEditor", allowCachedLogin: true) { [weak self] in
             AppLog.info(.postDetail, "回复入口登录检查完成，准备展示编辑器")
             self?.presentCommentEditor()
@@ -42,6 +43,7 @@ extension PostDetailViewController {
 
     func handleReply(to comment: Comment) {
         AppLog.info(.postDetail, "评论回复入口点击: commentID=\(comment.id), floor=\(comment.floorText ?? "nil")")
+        noteFloatingUserAction("点楼层回复")
         ensureNodeSeekLoggedIn(context: "replyComment", allowCachedLogin: true) { [weak self] in
             AppLog.info(.postDetail, "评论回复入口登录检查完成: commentID=\(comment.id)")
             self?.presentReplyEditor(action: "回复", for: comment)
@@ -49,12 +51,18 @@ extension PostDetailViewController {
     }
 
     func handleEditComment(_ comment: Comment) {
+        let hasSourceMarkdown = comment.sourceMarkdown?.isEmpty == false
+        AppLog.info(.postDetail, "评论编辑入口点击: commentID=\(comment.id), floor=\(comment.floorText ?? "nil"), 原文来源=\(hasSourceMarkdown ? "postData.markdown" : "HTML 纯文本兜底")")
+        noteFloatingUserAction("点楼层编辑")
         ensureNodeSeekLoggedIn(context: "editComment", allowCachedLogin: true) { [weak self] in
             guard let self else { return }
-            let plainText = CommentCopyTextFormatter.plainText(for: comment, baseURL: self.baseURL)
-            self.replyComposerMode = .plain
-            self.replyTextView.text = plainText
-            self.presentReplyEditor(mode: .plain)
+            // 站点保存的是 markdown。纯文本会把贴纸 `:xhj001:`、图片
+            // `![image](…)` 压成一句话，保存时就把这些覆盖没了，所以优先用内联
+            // postData 里的原文，取不到才退回纯文本。
+            let prefill = comment.sourceMarkdown.flatMap { $0.isEmpty == false ? $0 : nil }
+                ?? CommentCopyTextFormatter.plainText(for: comment, baseURL: self.baseURL)
+            self.replyTextView.text = prefill
+            self.presentReplyEditor(mode: .plain, editing: comment)
         }
     }
 
@@ -71,6 +79,7 @@ extension PostDetailViewController {
             contentHTML: header.contentHTML
         )
         AppLog.info(.postDetail, "楼主回复入口点击: postID=\(header.postID)")
+        noteFloatingUserAction("点楼主回复")
         ensureNodeSeekLoggedIn(context: "replyPostHeader", allowCachedLogin: true) { [weak self] in
             AppLog.info(.postDetail, "楼主回复入口登录检查完成: postID=\(header.postID)")
             self?.presentReplyEditor(action: "回复", for: comment)
@@ -79,6 +88,7 @@ extension PostDetailViewController {
 
     func handleQuote(_ comment: Comment) {
         AppLog.info(.postDetail, "评论引用入口点击: commentID=\(comment.id), floor=\(comment.floorText ?? "nil")")
+        noteFloatingUserAction("点楼层引用")
         ensureNodeSeekLoggedIn(context: "quoteComment", allowCachedLogin: true) { [weak self] in
             AppLog.info(.postDetail, "评论引用入口登录检查完成: commentID=\(comment.id)")
             self?.presentReplyEditor(action: "引用", for: comment)
@@ -92,74 +102,16 @@ extension PostDetailViewController {
         floatingReplyPanel.isHidden = isHidden
         floatingReplyButtonContainer.isHidden = isHidden
         if isHidden {
-            floatingControlsHideWorkItem?.cancel()
-            floatingControlsRevealed = false
-            floatingScrollMovement = 0
-            floatingReplyButtonContainer.alpha = 1
-        } else {
-            if abs(floatingReplyButtonContainer.alpha - floatingControlsActiveAlpha) < 0.01 {
-                floatingControlsRevealed = true
-            } else {
-                floatingControlsRevealed = false
-                floatingReplyButtonContainer.alpha = floatingControlsIdleAlpha
-            }
-            // 进帖默认超高透明度；滑动后显示 30% 透明度；停止 2 秒后淡回超高透明度。
-            scheduleFloatingControlsHide()
+            // 下次再出现时回到"贴着右边收起"的默认态。
+            isFloatingDocked = true
         }
-    }
-
-    func handleFloatingControlsScrollActivity(_ scrollView: UIScrollView) {
-        guard floatingReplyButtonContainer.isHidden == false else { return }
-        let currentY = scrollView.contentOffset.y
-        let delta = abs(currentY - lastFloatingScrollOffsetY)
-        lastFloatingScrollOffsetY = currentY
-        if floatingControlsRevealed == false {
-            floatingScrollMovement += delta
-            guard floatingScrollMovement >= floatingControlsRevealThreshold else { return }
-        }
-        revealFloatingControlsIfNeeded()
-        scheduleFloatingControlsHide()
-    }
-
-    private func revealFloatingControlsIfNeeded() {
-        guard floatingControlsRevealed == false else { return }
-        floatingControlsRevealed = true
-        floatingScrollMovement = 0
-        UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-            self.floatingReplyButtonContainer.alpha = self.floatingControlsActiveAlpha
-        }
-    }
-
-    private func scheduleFloatingControlsHide() {
-        floatingControlsHideWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self, self.floatingControlsRevealed else { return }
-            self.fadeFloatingControlsToIdle()
-        }
-        floatingControlsHideWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + floatingControlsHideDelay, execute: workItem)
-    }
-
-    func applyFloatingControlsIdleStateIfNeeded() {
-        guard floatingControlsRevealed == false,
-              floatingReplyButtonContainer.isHidden == false,
-              abs(floatingReplyButtonContainer.alpha - floatingControlsIdleAlpha) > 0.01 else {
-            return
-        }
-        floatingReplyButtonContainer.alpha = floatingControlsIdleAlpha
-    }
-
-    private func fadeFloatingControlsToIdle() {
-        guard floatingControlsRevealed, floatingReplyButtonContainer.isHidden == false else { return }
-        floatingControlsRevealed = false
-        floatingScrollMovement = 0
-        UIView.animate(withDuration: 0.4, delay: 0, options: [.curveEaseIn, .allowUserInteraction]) {
-            self.floatingReplyButtonContainer.alpha = self.floatingControlsIdleAlpha
-        }
+        // 透明度、蓝条、空闲计时器都由收纳状态自己管，这里只决定"该不该收起"。
+        applyFloatingDockState(animated: false)
     }
 
     @objc
     func scrollToTopTapped() {
+        noteFloatingUserAction("点回顶部")
         let tableView = tableNode.view
         let topOffset = CGPoint(
             x: -tableView.adjustedContentInset.left,
@@ -168,14 +120,17 @@ extension PostDetailViewController {
         tableView.setContentOffset(topOffset, animated: true)
     }
 
-    func presentReplyEditor(mode: CommentComposerMode) {
-        AppLog.info(.postDetail, "准备展示回复编辑器: showsReplyEntry=\(showsReplyEntry), displayMode=\(displayMode), replies=\(mode.replies.count), quotes=\(mode.quotes.count)")
+    func presentReplyEditor(mode: CommentComposerMode, editing comment: Comment? = nil) {
+        AppLog.info(.postDetail, "准备展示回复编辑器: showsReplyEntry=\(showsReplyEntry), displayMode=\(displayMode), replies=\(mode.replies.count), quotes=\(mode.quotes.count), editingCommentID=\(comment?.id ?? "nil")")
         guard showsReplyEntry, displayMode == .content else {
             AppLog.warning(.postDetail, "跳过展示回复编辑器: showsReplyEntry=\(showsReplyEntry), displayMode=\(displayMode)")
             return
         }
-        replyComposerMode = mode
-        updateReplyContext(for: mode)
+        // 编辑和回复/引用互斥：编辑发的是这一楼的新正文，不能带 @某人 或引用块。
+        editingComment = comment
+        replyComposerMode = comment == nil ? mode : .plain
+        updateReplyContext(for: replyComposerMode)
+        updateReplySendButtonTitle()
         replyEditorBackdrop.isHidden = false
         replyEditorContainer.isHidden = false
         view.bringSubviewToFront(replyEditorBackdrop)
@@ -400,6 +355,8 @@ extension PostDetailViewController {
 
     @objc
     func dismissReplyEditor() {
+        editingComment = nil
+        updateReplySendButtonTitle()
         replyTextView.resignFirstResponder()
         setStickerPickerVisible(false, animated: false)
         replyEditorBackdrop.isHidden = true
@@ -428,23 +385,39 @@ extension PostDetailViewController {
         }
     }
 
+    var replySendButtonTitle: String {
+        editingComment == nil ? "发送" : "保存"
+    }
+
+    func updateReplySendButtonTitle() {
+        guard var configuration = inlineReplySendButton.configuration else { return }
+        let isSubmitting = configuration.showsActivityIndicator
+        configuration.title = isSubmitting ? nil : replySendButtonTitle
+        inlineReplySendButton.configuration = configuration
+        inlineReplySendButton.accessibilityLabel = isSubmitting ? "正在发送评论" : replySendButtonTitle
+    }
+
     @objc
     func sendReplyTapped() {
         let startedAt = Date()
         let rawText = replyTextView.text ?? ""
-        AppLog.info(.postDetail, "发送回复按钮点击: rawLength=\(rawText.count), trimmedLength=\(rawText.trimmingCharacters(in: .whitespacesAndNewlines).count), replies=\(replyComposerMode.replies.count), quotes=\(replyComposerMode.quotes.count), buttonEnabled=\(inlineReplySendButton.isEnabled), buttonUserInteraction=\(inlineReplySendButton.isUserInteractionEnabled), editorEditable=\(replyTextView.isEditable)")
+        let editCommentID = editingComment?.id
+        AppLog.info(.postDetail, "发送回复按钮点击: rawLength=\(rawText.count), trimmedLength=\(rawText.trimmingCharacters(in: .whitespacesAndNewlines).count), replies=\(replyComposerMode.replies.count), quotes=\(replyComposerMode.quotes.count), editCommentID=\(editCommentID ?? "nil"), buttonEnabled=\(inlineReplySendButton.isEnabled), buttonUserInteraction=\(inlineReplySendButton.isUserInteractionEnabled), editorEditable=\(replyTextView.isEditable)")
         guard let content = Self.trimmedNonEmpty(replyTextView.formattedSubmissionText()) else {
             AppLog.warning(.postDetail, "发送回复中止: 内容为空, elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
             showError(message: "回复内容不能为空。")
             return
         }
 
-        ensureNodeSeekLoggedIn(context: "sendReply", allowCachedLogin: true) { [weak self] in
+        ensureNodeSeekLoggedIn(context: editCommentID == nil ? "sendReply" : "editCommentSubmit", allowCachedLogin: true) { [weak self] in
             guard let self else { return }
             AppLog.info(.postDetail, "发送回复登录检查完成: elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
-            let resolvedContent = resolvedReplyContent(from: content)
-            AppLog.info(.postDetail, "发送回复内容构建完成: inputLength=\(content.count), resolvedLength=\(resolvedContent.count), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
-            presenter.didTapSendReply(content: resolvedContent)
+            // 编辑发的是这一楼自己的正文，不能拼 @某人 前缀或引用块。
+            let resolvedContent = editCommentID == nil
+                ? self.resolvedReplyContent(from: content)
+                : content
+            AppLog.info(.postDetail, "发送回复内容构建完成: inputLength=\(content.count), resolvedLength=\(resolvedContent.count), editCommentID=\(editCommentID ?? "nil"), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+            self.presenter.didTapSendReply(content: resolvedContent, editCommentID: editCommentID)
         }
     }
 

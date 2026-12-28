@@ -19,10 +19,11 @@ final class CommentCopySheetViewController: UIViewController {
     private let pasteboardStringWriter: PasteboardStringWriter
 
     private let titleLabel = UILabel()
+    private let selectAllButton = UIButton(type: .system)
     private let textView = UITextView()
     private let copyButton = UIButton(type: .system)
     private let cancelButton = UIButton(type: .system)
-    private var hasSelectedAllAfterPresentation = false
+    private var hasBecomeFirstResponderAfterPresentation = false
 
     init(
         text: String,
@@ -50,19 +51,29 @@ final class CommentCopySheetViewController: UIViewController {
         configureTextView()
         configureButtons()
         layoutContent()
-        selectAllText()
+        // 打开时不预选：以前一进来就全选，长按复制只能整条拷走，
+        // 想拷其中一段得先把满屏的选区手柄拖半天。
+        refreshCopyButtonState()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        selectAllTextAfterPresentationIfNeeded()
+        guard hasBecomeFirstResponderAfterPresentation == false else { return }
+        hasBecomeFirstResponderAfterPresentation = true
+        textView.becomeFirstResponder()
     }
 
+    /// 没有选区时不写剪贴板 —— 静默拷全部会让人以为选段没生效。
     func copySelection() {
         let selectedText = currentSelectedText()
-        let textToCopy = selectedText.isEmpty ? textView.text ?? "" : selectedText
-        pasteboardStringWriter(textToCopy)
+        guard selectedText.isEmpty == false else { return }
+        pasteboardStringWriter(selectedText)
         dismiss(animated: true)
+    }
+
+    func selectAll() {
+        textView.selectedRange = NSRange(location: 0, length: (textView.text as NSString).length)
+        refreshCopyButtonState()
     }
 
     private func configureTitleLabel() {
@@ -81,18 +92,25 @@ final class CommentCopySheetViewController: UIViewController {
         textView.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
         textView.isEditable = false
         textView.isSelectable = true
+        textView.delegate = self
         textView.accessibilityIdentifier = "comment-copy-text-view"
         textView.translatesAutoresizingMaskIntoConstraints = false
     }
 
     private func configureButtons() {
-        configureFilledButton(copyButton, title: "复制")
+        configureFilledButton(copyButton, title: "复制选中")
         copyButton.accessibilityIdentifier = "comment-copy-selected-button"
         copyButton.addTarget(self, action: #selector(copySelectionTapped), for: .touchUpInside)
 
         configurePlainButton(cancelButton, title: "取消")
         cancelButton.accessibilityIdentifier = "comment-copy-cancel-button"
         cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
+
+        selectAllButton.setTitle("全选", for: .normal)
+        selectAllButton.setTitleColor(.systemBlue, for: .normal)
+        selectAllButton.accessibilityIdentifier = "comment-copy-select-all-button"
+        selectAllButton.addTarget(self, action: #selector(selectAllTapped), for: .touchUpInside)
+        selectAllButton.translatesAutoresizingMaskIntoConstraints = false
     }
 
     private func configureFilledButton(_ button: UIButton, title: String) {
@@ -122,13 +140,17 @@ final class CommentCopySheetViewController: UIViewController {
         buttonStack.translatesAutoresizingMaskIntoConstraints = false
 
         view.addSubview(titleLabel)
+        view.addSubview(selectAllButton)
         view.addSubview(textView)
         view.addSubview(buttonStack)
 
         NSLayoutConstraint.activate([
             titleLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: Layout.verticalInset),
             titleLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: Layout.horizontalInset),
-            titleLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -Layout.horizontalInset),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: selectAllButton.leadingAnchor, constant: -8),
+            selectAllButton.firstBaselineAnchor.constraint(equalTo: titleLabel.firstBaselineAnchor),
+            selectAllButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -Layout.horizontalInset),
+            selectAllButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
 
             textView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: Layout.spacing),
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: Layout.horizontalInset),
@@ -142,17 +164,6 @@ final class CommentCopySheetViewController: UIViewController {
         ])
     }
 
-    private func selectAllText() {
-        textView.selectedRange = NSRange(location: 0, length: (textView.text as NSString).length)
-    }
-
-    private func selectAllTextAfterPresentationIfNeeded() {
-        guard hasSelectedAllAfterPresentation == false else { return }
-        hasSelectedAllAfterPresentation = true
-        textView.becomeFirstResponder()
-        selectAllText()
-    }
-
     private func currentSelectedText() -> String {
         let selectedRange = textView.selectedRange
         guard selectedRange.length > 0 else { return "" }
@@ -161,11 +172,26 @@ final class CommentCopySheetViewController: UIViewController {
         return source.substring(with: selectedRange)
     }
 
+    private func refreshCopyButtonState() {
+        let hasSelection = currentSelectedText().isEmpty == false
+        copyButton.isEnabled = hasSelection
+    }
+
     @objc private func copySelectionTapped() {
         copySelection()
     }
 
+    @objc private func selectAllTapped() {
+        selectAll()
+    }
+
     @objc private func cancelTapped() {
         dismiss(animated: true)
+    }
+}
+
+extension CommentCopySheetViewController: UITextViewDelegate {
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        refreshCopyButtonState()
     }
 }

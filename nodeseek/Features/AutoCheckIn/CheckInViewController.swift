@@ -12,6 +12,7 @@ final class CheckInViewController: UIViewController {
     private let detailLabel = UILabel()
     private let fixedButton = UIButton(type: .system)
     private let randomButton = UIButton(type: .system)
+    private let leaderboardButton = UIButton(type: .system)
     private let activityIndicator = UIActivityIndicatorView(style: .medium)
 
     private var boardState: AutoCheckInBoardState?
@@ -57,8 +58,9 @@ final class CheckInViewController: UIViewController {
         configureButton(randomButton, title: "试试手气", selector: #selector(randomCheckInTapped))
         fixedButton.accessibilityIdentifier = "check-in-fixed-button"
         randomButton.accessibilityIdentifier = "check-in-random-button"
+        configureLeaderboardButton()
 
-        let stack = UIStackView(arrangedSubviews: [statusLabel, detailLabel, fixedButton, randomButton])
+        let stack = UIStackView(arrangedSubviews: [statusLabel, detailLabel, fixedButton, randomButton, leaderboardButton])
         stack.axis = .vertical
         stack.alignment = .fill
         stack.spacing = 14
@@ -74,6 +76,7 @@ final class CheckInViewController: UIViewController {
             stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             fixedButton.heightAnchor.constraint(equalToConstant: 48),
             randomButton.heightAnchor.constraint(equalToConstant: 48),
+            leaderboardButton.heightAnchor.constraint(equalToConstant: 44),
             activityIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             activityIndicator.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 20)
         ])
@@ -90,6 +93,23 @@ final class CheckInViewController: UIViewController {
         configuration.baseForegroundColor = .white
         button.configuration = configuration
         button.addTarget(self, action: selector, for: .touchUpInside)
+    }
+
+    private func configureLeaderboardButton() {
+        var configuration = UIButton.Configuration.tinted()
+        configuration.title = "今日签到榜"
+        configuration.image = UIImage(systemName: "list.number")
+        configuration.imagePadding = 6
+        configuration.cornerStyle = .medium
+        configuration.baseForegroundColor = .label
+        configuration.baseBackgroundColor = .secondarySystemBackground
+        leaderboardButton.configuration = configuration
+        leaderboardButton.accessibilityIdentifier = "check-in-leaderboard-button"
+        leaderboardButton.addTarget(self, action: #selector(leaderboardTapped), for: .touchUpInside)
+    }
+
+    @objc private func leaderboardTapped() {
+        navigationController?.pushViewController(CheckInLeaderboardViewController(), animated: true)
     }
 
     @objc private func refreshTapped() {

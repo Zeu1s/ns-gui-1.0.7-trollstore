@@ -153,7 +153,10 @@ final class NodeSeekUserInfoStore {
     }
 
     private static func cacheKey(_ userID: Int) -> String {
-        "nodeseek.userInfo.\(userID)"
+        // 带版本号：徽章文案换过两次（天数 → 注册月份 → 又回天数）。
+        // 不换键的话，老用户头像旁边会一直挂着上一次存进去的旧文案，
+        // 要等那个人再被访问一次才刷新。
+        "nodeseek.userInfo.v3.\(userID)"
     }
 
     static func userID(from profileURL: URL?) -> Int? {

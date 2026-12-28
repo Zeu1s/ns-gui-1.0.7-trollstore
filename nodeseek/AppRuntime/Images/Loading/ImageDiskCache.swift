@@ -9,6 +9,9 @@ import CryptoKit
 import Foundation
 
 final class ImageDiskCache {
+    /// 原图缓存上限。原图单张可达数 MB，没有上限时长年只涨不跌。
+    static let maximumBytes = 200 * 1024 * 1024
+
     private let directory: URL
 
     init(directory: URL) {
@@ -26,6 +29,9 @@ final class ImageDiskCache {
             withIntermediateDirectories: true
         )
         try data.write(to: fileURL, options: [.atomic])
+        if byteSize() > Self.maximumBytes {
+            DiskCacheEviction.enforceLimit(directory: directory, maxBytes: Self.maximumBytes)
+        }
     }
 
     func byteSize() -> Int {

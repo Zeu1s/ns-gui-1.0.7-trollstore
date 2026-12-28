@@ -319,7 +319,12 @@ actor NodeSeekNotificationContentResolver {
     /// 站点每页评论数（第 2 页首个楼层推出来的那个值）是全站通用配置，
     /// 探到一次就够。此前每条通知都要先拉一遍第 2 页来推断它，
     /// 等于每条多付 1~2 次详情请求。
-    private var cachedCommentsPerPage: Int?
+    /// 每页评论数是站点级常数，探得后落盘：此前只存内存，冷启动后第一批
+    /// 楼层 >10 的通知都要先多抓一趟第 2 页做探测，白占一个排速槽位。
+    private var cachedCommentsPerPage: Int? = {
+        let stored = UserDefaults.standard.integer(forKey: "NodeSeekNotification.commentsPerPage")
+        return stored > 0 ? stored : nil
+    }()
 
 
     struct ResolvedContent: Sendable {
@@ -362,6 +367,7 @@ actor NodeSeekNotificationContentResolver {
             return nil
         }
         cachedCommentsPerPage = commentsPerPage
+        UserDefaults.standard.set(commentsPerPage, forKey: "NodeSeekNotification.commentsPerPage")
 
         let targetPage = Self.page(for: record.floorID, commentsPerPage: commentsPerPage)
         guard targetPage != 2,
@@ -380,6 +386,20 @@ actor NodeSeekNotificationContentResolver {
         let key = "\(postID)-\(page)"
         if let cached = cachedDetails[key] {
             return cached
+        }
+        // 共享详情缓存：摘要补全或前台刚抓过的同一页直接复用，不再排队重抓；
+        // 命中后回填本 actor 的缓存，后续同一轮补全走更快的私有路径。
+        if let shared = await PostDetailCache.shared.detail(postID: "\(postID)", page: page) {
+            cachedDetails[key] = shared
+            if cachedDetailKeys.contains(key) == false {
+                cachedDetailKeys.append(key)
+            }
+            while cachedDetails.count > DetailRequestLimit.maximumCachedDetails,
+                  let oldestKey = cachedDetailKeys.first {
+                cachedDetailKeys.removeFirst()
+                cachedDetails.removeValue(forKey: oldestKey)
+            }
+            return shared
         }
         if let retryDate = failedDetailRetryDates[key] {
             if retryDate > Date() {
@@ -428,7 +448,9 @@ actor NodeSeekNotificationContentResolver {
         postID: Int,
         page: Int
     ) async -> PostDetail? {
-        await detailRequestPacer.acquire()
+        // 通知补全是后台任务，用后台优先级，前台列表补抓可以插到它前面；
+        // 等待期间被取消（下一轮接管）就直接放弃，不再发出这次请求。
+        guard await detailRequestPacer.acquire(priority: .background) else { return nil }
         let detail = await loadDetailWithoutSlot(using: service, postID: postID, page: page)
         await detailRequestPacer.release()
         return detail

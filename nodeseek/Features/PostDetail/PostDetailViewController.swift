@@ -229,7 +229,9 @@ class PostDetailViewController: UIViewController {
         static let horizontalInset: CGFloat = PostDetailContentLayout.horizontalInset
         static let replyButtonBottomInset: CGFloat = 112
         static let floatingActionWidth: CGFloat = 52
-        static let floatingActionHeight: CGFloat = 88
+        static let floatingActionCardSize: CGFloat = 52
+        static let floatingActionCardGap: CGFloat = 8
+        static let floatingActionHeight: CGFloat = Layout.floatingActionCardSize * 2 + Layout.floatingActionCardGap
     }
 
     let presenter: PostDetailPresenterProtocol
@@ -275,6 +277,8 @@ class PostDetailViewController: UIViewController {
     var showsReplyEntry = false
     let stickerCookieSession = NodeSeekCookieSession()
     var replyComposerMode: CommentComposerMode = .plain
+    /// 非空时编辑器处于「编辑自己楼层」状态，发送键走 edit-comment 而不是新评论。
+    var editingComment: Comment?
     var replyContextBarHeightConstraint: NSLayoutConstraint?
     var replyStickerPickerHeightConstraint: NSLayoutConstraint?
     let leadingScreensForBatching: CGFloat = 2.0
@@ -398,56 +402,62 @@ class PostDetailViewController: UIViewController {
         return button
     }()
 
-    let replyButton: UIButton = {
+    /// 悬浮键的统一外观：独立圆角卡片（白底 + 细描边 + 软投影），图标用 `label` 色。
+    /// 不用 `configuration.background` 画底色，那样圆角和投影都跟不到层上。
+    static func makeFloatingCardButton(
+        systemName: String,
+        weight: UIImage.SymbolWeight,
+        identifier: String,
+        label: String
+    ) -> UIButton {
         let button = UIButton(type: .system)
         var configuration = UIButton.Configuration.plain()
-        let symbolConfiguration = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
-        configuration.image = UIImage(systemName: "text.bubble.fill", withConfiguration: symbolConfiguration)
-        configuration.baseForegroundColor = .systemBackground
+        configuration.image = UIImage(
+            systemName: systemName,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: weight)
+        )
+        configuration.baseForegroundColor = .label
+        configuration.contentInsets = .zero
         configuration.background.backgroundColor = .clear
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 12)
         button.configuration = configuration
-        button.accessibilityIdentifier = "post-detail-reply-button"
-        button.accessibilityLabel = "评论"
+        button.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.97)
+        button.layer.cornerRadius = 17
+        button.layer.cornerCurve = .continuous
+        button.layer.borderWidth = 1 / UIScreen.main.scale
+        button.layer.borderColor = UIColor.separator.cgColor
+        button.layer.shadowColor = UIColor.black.cgColor
+        button.layer.shadowOpacity = 0.14
+        button.layer.shadowRadius = 7
+        button.layer.shadowOffset = CGSize(width: 0, height: 3)
+        button.accessibilityIdentifier = identifier
+        button.accessibilityLabel = label
         button.isHidden = true
         button.translatesAutoresizingMaskIntoConstraints = false
         return button
-    }()
+    }
 
-    let scrollToTopButton: UIButton = {
-        let button = UIButton(type: .system)
-        var configuration = UIButton.Configuration.plain()
-        let symbolConfiguration = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-        configuration.image = UIImage(systemName: "arrow.up", withConfiguration: symbolConfiguration)
-        configuration.baseForegroundColor = .systemBackground
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 12)
-        button.configuration = configuration
-        button.accessibilityIdentifier = "post-detail-scroll-to-top-button"
-        button.accessibilityLabel = "回到顶部"
-        button.isHidden = true
-        button.translatesAutoresizingMaskIntoConstraints = false
-        return button
-    }()
+    let replyButton: UIButton = PostDetailViewController.makeFloatingCardButton(
+        systemName: "text.bubble.fill",
+        weight: .regular,
+        identifier: "post-detail-reply-button",
+        label: "评论"
+    )
+
+    let scrollToTopButton: UIButton = PostDetailViewController.makeFloatingCardButton(
+        systemName: "arrow.up",
+        weight: .semibold,
+        identifier: "post-detail-scroll-to-top-button",
+        label: "回到顶部"
+    )
 
     let floatingReplyPanel: UIView = {
         let view = UIView()
-        view.backgroundColor = .label.withAlphaComponent(0.20)
-        view.alpha = 1.0
-        view.layer.cornerRadius = 22
-        view.layer.cornerCurve = .continuous
-        view.layer.borderWidth = 0.5
-        view.layer.borderColor = UIColor.separator.cgColor
-        view.clipsToBounds = true
+        // 两张卡片各自带底色，这里只当堆叠容器：透明且不裁切，否则卡片投影会被切掉。
+        view.backgroundColor = .clear
+        view.clipsToBounds = false
         view.isHidden = true
         view.translatesAutoresizingMaskIntoConstraints = false
         view.accessibilityIdentifier = "post-detail-floating-action-panel"
-        return view
-    }()
-
-    let floatingActionDivider: UIView = {
-        let view = UIView()
-        view.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.25)
-        view.translatesAutoresizingMaskIntoConstraints = false
         return view
     }()
 
@@ -459,14 +469,36 @@ class PostDetailViewController: UIViewController {
     }()
 
     let floatingReplyButtonContainer: FloatingControlContainerView
-    var floatingControlsRevealed = false
-    var floatingControlsHideWorkItem: DispatchWorkItem?
-    let floatingControlsHideDelay: TimeInterval = 2
+    /// 停靠态透明度。滑动和静止都用这一档 —— 不再"滑动时变亮"。
     let floatingControlsIdleAlpha: CGFloat = 0.12
-    let floatingControlsActiveAlpha: CGFloat = 0.30
-    var lastFloatingScrollOffsetY: CGFloat = 0
-    var floatingScrollMovement: CGFloat = 0
-    let floatingControlsRevealThreshold: CGFloat = 16
+    /// 悬浮块收纳。默认贴右边只露 24pt（点一下才整块弹出）：
+    /// 有任何动作立刻收回，完全没操作 5 秒后自动收回。
+    /// 越狱机的左滑返回会吃掉所有横向手势，所以"拉出来"这条路走不通，只能点。
+    var isFloatingDocked = true
+    var floatingAdsorbedEdge: FloatingAdsorbableEdges = .right
+    var floatingDockIdleWorkItem: DispatchWorkItem?
+    var floatingDockGripLeadingConstraint: NSLayoutConstraint?
+    let floatingDockPeekWidth: CGFloat = 24
+    let floatingDockIdleDelay: TimeInterval = 5
+    let floatingDockGripFullHeight: CGFloat = 34
+    /// 只有弹出态全不透明，才看得清按的是哪张卡片。
+    let floatingDockedActiveAlpha: CGFloat = 1.0
+    let floatingDockGripView: UIView = {
+        let view = UIView()
+        view.backgroundColor = .systemBlue
+        view.layer.cornerRadius = 1
+        view.isUserInteractionEnabled = false
+        view.translatesAutoresizingMaskIntoConstraints = false
+        // 锚点放在顶边：倒计时用 transform 往下抽干时，是底边往回收而不是两头一起缩。
+        view.layer.anchorPoint = CGPoint(x: 0.5, y: 0)
+        view.accessibilityIdentifier = "post-detail-floating-dock-grip"
+        return view
+    }()
+    let floatingDockTapRecognizer: UITapGestureRecognizer = {
+        let recognizer = UITapGestureRecognizer()
+        recognizer.cancelsTouchesInView = true
+        return recognizer
+    }()
     let replyEditorBackdrop: UIControl = {
         let control = UIControl()
         control.backgroundColor = UIColor.black.withAlphaComponent(0.08)
@@ -743,7 +775,7 @@ class PostDetailViewController: UIViewController {
         attachmentLayoutRefreshWorkItem?.cancel()
         tableReloadWorkItem?.cancel()
         toastHideWorkItem?.cancel()
-        floatingControlsHideWorkItem?.cancel()
+        cancelFloatingDockIdleTimer()
         imageUploadTask?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
@@ -754,6 +786,10 @@ class PostDetailViewController: UIViewController {
         setupUI()
         replyTextView.onPasteImage = { [weak self] image in
             self?.uploadPastedReplyImage(image) ?? false
+        }
+        // 编辑器工具栏的"图片 → 从相册上传"走这里。
+        replyTextView.onPickImage = { [weak self] in
+            self?.uploadImageTapped()
         }
         presenter.viewDidLoad()
         Task { [weak self] in
@@ -792,7 +828,8 @@ class PostDetailViewController: UIViewController {
             horizontalAnchorView: replyButtonAnchorView
         )
         floatingReplyButtonContainer.syncFrame(with: replyButtonAnchorView)
-        applyFloatingControlsIdleStateIfNeeded()
+        // syncFrame 会把块贴回屏幕边缘，收纳态要在它之后重新挪出去。
+        applyFloatingDockState(animated: false)
     }
 
     @objc func restrictedPostBackTapped() {
@@ -1095,33 +1132,46 @@ class PostDetailViewController: UIViewController {
         replyButton.addTarget(self, action: #selector(replyButtonTapped), for: .touchUpInside)
         scrollToTopButton.addTarget(self, action: #selector(scrollToTopTapped), for: .touchUpInside)
         floatingReplyButtonContainer.onDragBegan = { [weak self] in
-            guard let self else { return }
-            self.floatingControlsHideWorkItem?.cancel()
-            self.floatingControlsRevealed = true
+            self?.undockFloatingControls(reason: "开始挪位置")
+        }
+        floatingReplyButtonContainer.onDragEnded = { [weak self] in
+            // 挪完位置也算"有动作"：松手立刻收回，位置照旧记住。
+            self?.noteFloatingUserAction("挪完位置")
         }
         floatingReplyButtonContainer.onAdsorbedEdgeChanged = { [weak self] edge in
-            self?.floatingReplyPanel.applyFloatingDockedCorners(for: edge)
+            guard let self, self.floatingAdsorbedEdge != edge else { return }
+            self.floatingAdsorbedEdge = edge
+            // 换边之后收纳方向也要反过来，蓝条跟着挪到外侧那条边。
+            self.applyFloatingDockState(animated: false)
         }
         floatingReplyPanel.addSubview(scrollToTopButton)
-        floatingReplyPanel.addSubview(floatingActionDivider)
         floatingReplyPanel.addSubview(replyButton)
         NSLayoutConstraint.activate([
             scrollToTopButton.leadingAnchor.constraint(equalTo: floatingReplyPanel.leadingAnchor),
             scrollToTopButton.trailingAnchor.constraint(equalTo: floatingReplyPanel.trailingAnchor),
             scrollToTopButton.topAnchor.constraint(equalTo: floatingReplyPanel.topAnchor),
-            scrollToTopButton.heightAnchor.constraint(equalToConstant: Layout.floatingActionHeight / 2),
-
-            floatingActionDivider.leadingAnchor.constraint(equalTo: floatingReplyPanel.leadingAnchor, constant: 8),
-            floatingActionDivider.trailingAnchor.constraint(equalTo: floatingReplyPanel.trailingAnchor, constant: -8),
-            floatingActionDivider.centerYAnchor.constraint(equalTo: floatingReplyPanel.centerYAnchor),
-            floatingActionDivider.heightAnchor.constraint(equalToConstant: 1 / UIScreen.main.scale),
+            scrollToTopButton.heightAnchor.constraint(equalToConstant: Layout.floatingActionCardSize),
 
             replyButton.leadingAnchor.constraint(equalTo: floatingReplyPanel.leadingAnchor),
             replyButton.trailingAnchor.constraint(equalTo: floatingReplyPanel.trailingAnchor),
             replyButton.bottomAnchor.constraint(equalTo: floatingReplyPanel.bottomAnchor),
-            replyButton.heightAnchor.constraint(equalToConstant: Layout.floatingActionHeight / 2)
+            replyButton.heightAnchor.constraint(equalToConstant: Layout.floatingActionCardSize)
         ])
         floatingReplyButtonContainer.hostControl(floatingReplyPanel)
+        // 蓝条是容器的子视图：跟着块一起走（含上下挪位置），但不跟着面板变透明。
+        // 顶边固定在整块的中线上方，高度从 34 缩到 0 就是"从上往下抽干"。
+        floatingReplyButtonContainer.addSubview(floatingDockGripView)
+        let gripLeading = floatingDockGripView.leadingAnchor.constraint(equalTo: floatingReplyButtonContainer.leadingAnchor, constant: 0)
+        floatingDockGripLeadingConstraint = gripLeading
+        NSLayoutConstraint.activate([
+            gripLeading,
+            floatingDockGripView.topAnchor.constraint(equalTo: floatingReplyButtonContainer.centerYAnchor, constant: -floatingDockGripFullHeight / 2),
+            floatingDockGripView.widthAnchor.constraint(equalToConstant: 2),
+            floatingDockGripView.heightAnchor.constraint(equalToConstant: floatingDockGripFullHeight)
+        ])
+        floatingDockTapRecognizer.addTarget(self, action: #selector(floatingDockTapped))
+        floatingReplyButtonContainer.addGestureRecognizer(floatingDockTapRecognizer)
+        applyFloatingDockState(animated: false)
         view.addSubview(replyButtonAnchorView)
         view.addSubview(floatingReplyButtonContainer)
         replyEditorBackdrop.addTarget(self, action: #selector(dismissReplyEditor), for: .touchUpInside)
@@ -1317,13 +1367,24 @@ class PostDetailViewController: UIViewController {
         tableKnownRowCount = currentRowCount
 
         var shift: CGFloat = 0
+        var anchoredRows: [Int] = []
         for indexPath in valid {
             guard let before = framesBefore[indexPath.row],
                   before.maxY <= viewportTop + 1 else { continue }
+            anchoredRows.append(indexPath.row)
             shift += tableNode.rectForRow(at: indexPath).height - before.height
         }
         // 亚像素/布局抖动不动偏移，避免无意义跳动。
-        guard abs(shift) > 1 else { return }
+        guard abs(shift) > 1 else {
+            // 真机日志里这条路径跑了 107 次，"行高补偿偏移"一次都没出现 —— 补偿从未生效。
+            // 分不清是"改高行的都在视口下方、本来不该补偿"还是"reloadRows 后当场量到的是旧高度"。
+            // 把两个判据都记下来，下一轮据此决定是修还是直接删掉这段。
+            AppLog.debug(
+                .postDetail,
+                "行高补偿未生效: 待刷新=\(valid.map(\.row).sorted()), 视口上方=\(anchoredRows), shift=\(String(format: "%.2f", shift))"
+            )
+            return
+        }
         var offset = scrollView.contentOffset
         offset.y += shift
         scrollView.contentOffset = offset

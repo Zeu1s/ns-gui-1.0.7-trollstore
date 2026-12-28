@@ -40,6 +40,10 @@ final class ProfileTabViewController: UIViewController {
     private let userInfoClient: NodeSeekUserInfoLoading
     private let relationshipClient: NodeSeekUserRelationshipManaging
     private let accountSettingsClient = NodeSeekAccountSettingsClient()
+    private let growthClient: NodeSeekAccountGrowthLoading = NodeSeekAccountGrowthClient()
+    private var growthTask: Task<Void, Never>?
+    /// 今日额度与签到状态。头部那一行和进度面板共用一份，不各拉一次接口。
+    private var latestGrowth: NodeSeekAccountGrowth?
     private let currentAccountStore: CurrentAccountStore
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private let headerView = ProfileHeaderView()
@@ -61,6 +65,12 @@ final class ProfileTabViewController: UIViewController {
     private var isChangingFollowState = false
     private var followState: NodeSeekFollowState = .notFollowing
     private var hasAppearedOnce = false
+    /// 上次资料加载成功的用户与时间。`viewWillAppear` 此前每次都全量重拉
+    /// （资料 + Readme + 今日成长三条链），切个 tab 回来也要等一轮；
+    /// 60 秒内直接沿用已展示内容，下拉刷新与手动刷新按钮不受此限。
+    private var lastSuccessfulProfileUserID: Int?
+    private var lastSuccessfulProfileLoadAt: Date?
+    private static let profileRefreshTTL: TimeInterval = 60
 
     init(
         userID: Int? = nil,
@@ -104,7 +114,9 @@ final class ProfileTabViewController: UIViewController {
             hasAppearedOnce = true
             return
         }
-        loadProfile()
+        // TTL 判断放到 loadProfile 里用当前账号快照核对：
+        // 在这里用内存里的旧账号判断，切账号后 60 秒内会显示旧资料。
+        loadProfile(forceRefresh: false)
     }
 
     override func viewDidLayoutSubviews() {
@@ -155,11 +167,17 @@ final class ProfileTabViewController: UIViewController {
         headerView.onFansTapped = { [weak self] in
             self?.openFansList()
         }
+        headerView.onFollowsTapped = { [weak self] in
+            self?.openFollowsList()
+        }
         headerView.onLevelTapped = { [weak self] in
             self?.openLevelInfo()
         }
         headerView.onFollowTapped = { [weak self] in
             self?.followUser()
+        }
+        headerView.onBlockTapped = { [weak self] in
+            self?.confirmBlockUser()
         }
         headerView.onTransferTapped = { [weak self] in
             self?.openStardustTransfer()
@@ -182,9 +200,8 @@ final class ProfileTabViewController: UIViewController {
         ])
     }
 
-    private func loadProfile() {
+    private func loadProfile(forceRefresh: Bool = true) {
         loadTask?.cancel()
-        readmeLoadGeneration &+= 1
         let hasVisibleProfile = userInfo != nil
         if hasVisibleProfile == false {
             headerView.setLoading()
@@ -195,6 +212,15 @@ final class ProfileTabViewController: UIViewController {
             guard Task.isCancelled == false else { return }
             self.account = account
             currentUserID = account?.nodeSeekUID
+            if forceRefresh == false,
+               requestedUserID == nil,
+               let lastSuccessfulProfileLoadAt,
+               lastSuccessfulProfileUserID == currentUserID,
+               Date().timeIntervalSince(lastSuccessfulProfileLoadAt) < Self.profileRefreshTTL,
+               userInfo != nil {
+                return
+            }
+            readmeLoadGeneration &+= 1
             guard let userID = requestedUserID ?? currentUserID else {
                 activeUserID = nil
                 userInfo = nil
@@ -231,6 +257,8 @@ final class ProfileTabViewController: UIViewController {
                 do {
                     let info = try await userInfoClient.loadUserInfo(userID: userID)
                     guard Task.isCancelled == false else { return }
+                    lastSuccessfulProfileUserID = userID
+                    lastSuccessfulProfileLoadAt = Date()
                     userInfo = info
                     followState = info.followState
                     headerView.configure(
@@ -242,6 +270,7 @@ final class ProfileTabViewController: UIViewController {
                     refreshControl.endRefreshing()
                     tableView.reloadData()
                     loadReadme(for: userID)
+                    loadDailyGrowth()
                     return
                 } catch {
                     guard Task.isCancelled == false else { return }
@@ -292,6 +321,11 @@ final class ProfileTabViewController: UIViewController {
 
     private func loadReadme(for userID: Int) {
         let generation = readmeLoadGeneration
+        // 先显上次落盘的 Readme：这一链最坏要走空间页 WebView 抓取（近 30 秒），
+        // 有缓存就不用对着"正在加载"等；新结果回来照常覆盖并回写缓存。
+        if readme == nil, let cached = Self.cachedReadme(for: userID) {
+            readme = cached
+        }
         hasResolvedReadme = false
         readmeContentHeight = 64
         armReadmeResolveWatchdog(userID: userID)
@@ -302,16 +336,20 @@ final class ProfileTabViewController: UIViewController {
                 let profile = try await self.accountSettingsClient.loadProfile(userID: userID)
                 guard self.readmeLoadGeneration == generation else { return }
                 var trimmedReadme = profile.readme.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmedReadme.isEmpty {
-                    // getInfo 未携带内容（他人资料接口固定 500）时走空间页抓取。
-                    // 空间页 SSR 是 12KB 骨架不含 readme（日志已证），直接用
-                    // WebView 渲染抓取（脚本含 API 直读回填）。
+                if trimmedReadme.isEmpty, profile.readmeProvided == false {
+                    // getInfo 没给 readme 字段（接口被拦/字段缺失）时才走空间页抓取。
+                    // 站点答了"这人没写签名档"（字段在、值为空）时**不跑**：
+                    // 兜底不可能抓到东西，却要握全局页面动作锁最坏 28 秒，
+                    // 把投票状态、别人的 getInfo、粉丝列表全排在后面。
                     if let rendered = await self.accountSettingsClient.loadReadmeViaSpacePage(userID: userID) {
                         trimmedReadme = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
                     }
+                } else if trimmedReadme.isEmpty {
+                    AppLog.info(.account, "readme 兜底已跳过: uid=\(userID), getInfo 确认无内容")
                 }
                 guard self.readmeLoadGeneration == generation, self.activeUserID == userID else { return }
                 self.readme = trimmedReadme.isEmpty ? nil : trimmedReadme
+                Self.storeCachedReadme(self.readme, for: userID)
                 self.readmeLoadFailed = false
             } catch {
                 guard self.readmeLoadGeneration == generation else { return }
@@ -327,6 +365,7 @@ final class ProfileTabViewController: UIViewController {
                     if let scraped, scraped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
                         guard self.readmeLoadGeneration == generation, self.activeUserID == userID else { return }
                         self.readme = scraped.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Self.storeCachedReadme(self.readme, for: userID)
                         self.readmeLoadFailed = false
                     } else {
                         guard self.readmeLoadGeneration == generation, self.activeUserID == userID else { return }
@@ -340,6 +379,22 @@ final class ProfileTabViewController: UIViewController {
             self.tableView.reloadData()
         }
     }
+    private static func readmeCacheKey(for userID: Int) -> String {
+        "NodeSeekProfile.readme.\(userID)"
+    }
+
+    private static func cachedReadme(for userID: Int) -> String? {
+        UserDefaults.standard.string(forKey: readmeCacheKey(for: userID))
+    }
+
+    private static func storeCachedReadme(_ readme: String?, for userID: Int) {
+        if let readme, readme.isEmpty == false {
+            UserDefaults.standard.set(readme, forKey: readmeCacheKey(for: userID))
+        } else {
+            UserDefaults.standard.removeObject(forKey: readmeCacheKey(for: userID))
+        }
+    }
+
     private static func isTemporaryServerError(_ error: Error) -> Bool {
         TemporaryServerErrorClassifier.isServiceUnavailable(error)
     }
@@ -440,22 +495,26 @@ final class ProfileTabViewController: UIViewController {
         )
     }
 
+    /// 点等级那一块出来的进度面板，照站点"进度系统"那一页画五条。
+    /// 站点自己没有这个页面（`/about` 会 302 到官方介绍帖），所以数据自己拼：
+    /// 等级用 getInfo 的 rank/coin，今日四条用 /api/progress/today + 签到榜的 record。
     private func openLevelInfo() {
-        // 站内没有独立的等级说明页（/about 会 302 到官方介绍帖），
-        // 改为本地弹窗展示等级与鸡腿的对应规则（App 内等级计算同源）。
-        let message = [
-            "Lv1：鸡腿 ≥ 100",
-            "Lv2：鸡腿 ≥ 400",
-            "Lv3：鸡腿 ≥ 900",
-            "Lv4：鸡腿 ≥ 1600",
-            "Lv5：鸡腿 ≥ 2500",
-            "Lv6：鸡腿 ≥ 3600",
-            "",
-            "等级由鸡腿数目按开方公式折算，发帖被送鸡腿即可提升。"
-        ].joined(separator: "\n")
-        let alert = UIAlertController(title: "等级说明", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "知道了", style: .default))
-        present(alert, animated: true)
+        guard let info = userInfo else { return }
+        let panel = NodeSeekProgressPanelViewController(
+            coin: info.coin,
+            level: info.level,
+            growth: latestGrowth
+        )
+        let navigation = UINavigationController(rootViewController: panel)
+        navigation.modalPresentationStyle = .pageSheet
+        present(navigation, animated: true)
+        guard latestGrowth == nil else { return }
+        Task { [weak self, weak panel] in
+            guard let self else { return }
+            let growth = await self.growthClient.loadGrowth()
+            self.latestGrowth = growth
+            panel?.update(growth: growth)
+        }
     }
 
     private func openFansList() {
@@ -464,6 +523,74 @@ final class ProfileTabViewController: UIViewController {
             FansListViewController(fansOf: uid, isSelfProfile: uid == currentUserID),
             animated: true
         )
+    }
+
+    private func openFollowsList() {
+        guard let uid = activeUserID else { return }
+        navigationController?.pushViewController(
+            FansListViewController(followsOf: uid, isSelfProfile: uid == currentUserID),
+            animated: true
+        )
+    }
+
+    /// 屏蔽是有后果、且在这一页没法撤销的操作，所以先确认一次，
+    /// 并当场说清楚去哪儿取消。
+    private func confirmBlockUser() {
+        guard let userID = activeUserID, userID != currentUserID else { return }
+        guard currentUserID != nil else {
+            presentMessage(title: "请先登录", message: "登录后才能屏蔽用户。")
+            return
+        }
+        let name = userInfo?.username ?? "用户 \(userID)"
+        let alert = UIAlertController(
+            title: "屏蔽 \(name)？",
+            message: "屏蔽后这个人的内容不再显示。要取消，去\u{201c}我的 → 屏蔽用户\u{201d}。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "屏蔽", style: .destructive) { [weak self] _ in
+            self?.blockUser(userID: userID, username: name)
+        })
+        present(alert, animated: true)
+    }
+
+    private func blockUser(userID: Int, username: String) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.relationshipClient.setBlocked(userID: userID, username: username, blocked: true)
+                self.presentMessage(title: "已屏蔽", message: "要取消，去\u{201c}我的 → 屏蔽用户\u{201d}。")
+            } catch {
+                self.presentMessage(title: "屏蔽失败", message: error.localizedDescription)
+            }
+        }
+    }
+
+    /// 应用内的屏蔽列表（看 / 取消 / 添加），不再塞站点的设置页 ——
+    /// 那张表在 WKWebView 里右列会被顶出屏幕，只看得见人名看不见"删除"。
+    private func openBlockedUsersSettings() {
+        navigationController?.pushViewController(
+            BlockedUsersViewController(onOpenProfile: { [weak self] userID in
+                self?.navigationController?.pushViewController(
+                    ProfileTabViewController(userID: userID),
+                    animated: true
+                )
+            }),
+            animated: true
+        )
+    }
+
+    /// 今日额度和签到只是头部多一行信息，不该挡资料主流程：
+    /// 单独一个任务，慢或者失败都只是那一行显示"暂不可用"。
+    private func loadDailyGrowth() {
+        growthTask?.cancel()
+        growthTask = Task { [weak self] in
+            guard let self else { return }
+            let growth = await self.growthClient.loadGrowth()
+            guard Task.isCancelled == false else { return }
+            self.latestGrowth = growth
+            self.headerView.applyDaily(growth)
+        }
     }
 
     private func openPrivateMessage() {
@@ -655,7 +782,9 @@ extension ProfileTabViewController: UITableViewDataSource, UITableViewDelegate {
         case .readme:
             return userInfo == nil ? 0 : 1
         case .utility:
-            return requestedUserID == nil ? 1 : 0
+            // 0 = 设置，1 = 屏蔽用户。第二条是原来藏在"设置 → NodeSeek 设置 → 屏蔽用户"
+            // 四级深处的入口，从"我的"一步就到。
+            return requestedUserID == nil ? 2 : 0
         }
     }
 
@@ -731,8 +860,13 @@ extension ProfileTabViewController: UITableViewDataSource, UITableViewDelegate {
                 cell.isUserInteractionEnabled = activeUserID != nil
                 configuration.textProperties.color = activeUserID == nil ? .secondaryLabel : .label
             case .utility:
-                configuration.text = "设置"
-                configuration.image = UIImage(systemName: "gearshape")
+                if indexPath.row == 1 {
+                    configuration.text = "屏蔽用户"
+                    configuration.image = UIImage(systemName: "person.crop.circle.badge.xmark")
+                } else {
+                    configuration.text = "设置"
+                    configuration.image = UIImage(systemName: "gearshape")
+                }
                 configuration.imageProperties.tintColor = .secondaryLabel
                 cell.accessoryType = .disclosureIndicator
                 cell.isUserInteractionEnabled = true
@@ -752,911 +886,13 @@ extension ProfileTabViewController: UITableViewDataSource, UITableViewDelegate {
             guard let row = ContentRow(rawValue: indexPath.row), activeUserID != nil else { return }
             openContent(row)
         case .utility:
-            navigationController?.pushViewController(SettingsViewController(), animated: true)
+            if indexPath.row == 1 {
+                openBlockedUsersSettings()
+            } else {
+                navigationController?.pushViewController(SettingsViewController(), animated: true)
+            }
         case .readme:
             break
         }
-    }
-}
-private final class ProfileHeaderView: UIView {
-    /// 根据操作按钮是否可见计算头部高度：头像行 + 简介 + 统计卡 + 操作按钮。
-    var preferredHeight: CGFloat {
-        actionStack.isHidden ? 192 : 236
-    }
-
-    var onHeightNeedsUpdate: (() -> Void)?
-
-    var onPrivateMessageTapped: (() -> Void)?
-    var onDiscussionsTapped: (() -> Void)?
-    var onCommentsTapped: (() -> Void)?
-    var onCoinTapped: (() -> Void)?
-    var onStardustTapped: (() -> Void)?
-    var onFansTapped: (() -> Void)?
-    var onLevelTapped: (() -> Void)?
-    var onFollowTapped: (() -> Void)?
-    var onTransferTapped: (() -> Void)?
-
-    private let avatarImageView = UIImageView()
-    private let nameLabel = UILabel()
-    private let statusLabel = UILabel()
-    private let metricContainer = UIView()
-    private let metricStack = UIStackView()
-    private let actionStack = UIStackView()
-    private let transferButton = UIButton(type: .system)
-    private let followButton = UIButton(type: .system)
-    private let privateMessageButton = UIButton(type: .system)
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .systemGroupedBackground
-        setupUI()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func setLoading() {
-        avatarImageView.image = UIImage(systemName: "person.crop.circle.fill")
-        avatarImageView.tintColor = .tertiaryLabel
-        nameLabel.text = "正在加载"
-        statusLabel.text = ""
-        setActionsVisible(false)
-        setMetrics(Self.placeholderMetrics)
-    }
-
-    func setSignedOut() {
-        avatarImageView.image = UIImage(systemName: "person.crop.circle.badge.questionmark")
-        avatarImageView.tintColor = .secondaryLabel
-        nameLabel.text = "未登录"
-        statusLabel.text = "登录后可查看个人资料"
-        setActionsVisible(false)
-        setMetrics(Self.placeholderMetrics)
-    }
-
-    func setError(_ message: String) {
-        avatarImageView.image = UIImage(systemName: "exclamationmark.circle")
-        avatarImageView.tintColor = .systemOrange
-        nameLabel.text = "资料加载失败"
-        statusLabel.text = message
-        setActionsVisible(false)
-        setMetrics(Self.placeholderMetrics)
-    }
-
-    func configure(userInfo: NodeSeekUserInfo, avatarURL: URL, isCurrentUser: Bool, followState: NodeSeekFollowState) {
-        avatarImageView.image = UIImage(systemName: "person.crop.circle.fill")
-        avatarImageView.tintColor = .tertiaryLabel
-        ImageLoad.url(avatarURL)
-            .toAvatar(requestID: "profile-\(userInfo.userID)")
-            .into(avatarImageView)
-        let nickname = userInfo.username ?? (isCurrentUser ? "我的账号" : "未知用户")
-        // 对照官方 PWA：主标题为昵称，ID 并入简介行。
-        nameLabel.text = nickname
-        let bio = userInfo.bio?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let highlightedAttributes: [NSAttributedString.Key: Any] = [
-            .foregroundColor: UIColor.systemOrange,
-            .font: UIFont.preferredFont(forTextStyle: .footnote)
-        ]
-        let status = NSMutableAttributedString(
-            string: "ID \(userInfo.userID) · Lv \(userInfo.level) · 加入 \(userInfo.joinDays) 天",
-            attributes: highlightedAttributes
-        )
-        if bio.isEmpty == false {
-            status.append(NSAttributedString(
-                string: " · \(bio)",
-                attributes: [.foregroundColor: UIColor.secondaryLabel]
-            ))
-        }
-        statusLabel.attributedText = status
-        setActionsVisible(!isCurrentUser)
-        setFollowState(followState)
-        setMetrics([
-            ProfileMetric(
-                title: "等级",
-                value: "Lv \(userInfo.level)",
-                image: UIImage(systemName: "diamond"),
-                onTap: isCurrentUser ? onLevelTapped : nil
-            ),
-            ProfileMetric(
-                title: "主题帖",
-                value: "\(userInfo.nPost)",
-                image: UIImage(systemName: "square.and.pencil"),
-                onTap: onDiscussionsTapped
-            ),
-            ProfileMetric(
-                title: "鸡腿",
-                value: "\(userInfo.coin)",
-                image: ReactionIconRenderer.chickenLeg(pointSize: 18),
-                imageTintColor: .secondaryLabel,
-                onTap: onCoinTapped
-            ),
-            ProfileMetric(
-                title: "评论数",
-                value: "\(userInfo.nComment)",
-                image: UIImage(systemName: "text.bubble"),
-                onTap: onCommentsTapped
-            ),
-            ProfileMetric(
-                title: "星辰",
-                value: "\(userInfo.stardust)",
-                image: UIImage(systemName: "wallet.pass"),
-                onTap: onStardustTapped
-            ),
-            ProfileMetric(
-                title: "粉丝",
-                value: "\(userInfo.fans)",
-                image: UIImage(systemName: "dot.radiowaves.left.and.right"),
-                onTap: onFansTapped
-            )
-        ])
-    }
-
-    func setFollowLoading(_ isLoading: Bool) {
-        followButton.configuration?.showsActivityIndicator = isLoading
-        followButton.isEnabled = !isLoading
-    }
-
-    func setFollowState(_ followState: NodeSeekFollowState) {
-        var configuration = followButton.configuration ?? UIButton.Configuration.gray()
-        if followState.isMutual {
-            configuration.title = "互相关注"
-            configuration.image = UIImage(systemName: "person.2.fill")
-            followButton.accessibilityLabel = "互相关注，点击取消关注"
-        } else if followState.isFollowing {
-            configuration.title = "取消关注"
-            configuration.image = UIImage(systemName: "person.badge.minus")
-            followButton.accessibilityLabel = "取消关注"
-        } else {
-            configuration.title = "关注"
-            configuration.image = UIImage(systemName: "person.badge.plus")
-            followButton.accessibilityLabel = "关注用户"
-        }
-        configuration.imagePadding = 4
-        configuration.baseBackgroundColor = .tertiarySystemFill
-        configuration.baseForegroundColor = .label
-        configuration.cornerStyle = .medium
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8)
-        followButton.configuration = configuration
-    }
-
-    private func setupUI() {
-        // 与下方 insetGrouped 内容单元保持相同的左右边距。
-        layoutMargins = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 20)
-
-        // 对照官方 PWA：大头像（圆角方形）、名字与简介、等宽统计卡一行。
-        avatarImageView.translatesAutoresizingMaskIntoConstraints = false
-        avatarImageView.contentMode = .scaleAspectFill
-        avatarImageView.clipsToBounds = true
-        avatarImageView.layer.cornerRadius = 12
-
-        nameLabel.translatesAutoresizingMaskIntoConstraints = false
-        nameLabel.font = .preferredFont(forTextStyle: .title3)
-        nameLabel.textColor = .label
-        nameLabel.textAlignment = .left
-        nameLabel.adjustsFontForContentSizeCategory = true
-        nameLabel.adjustsFontSizeToFitWidth = true
-        nameLabel.minimumScaleFactor = 0.8
-        nameLabel.lineBreakMode = .byTruncatingTail
-
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        statusLabel.font = .preferredFont(forTextStyle: .footnote)
-        statusLabel.textColor = .secondaryLabel
-        statusLabel.textAlignment = .left
-        statusLabel.adjustsFontForContentSizeCategory = true
-        statusLabel.numberOfLines = 2
-        statusLabel.lineBreakMode = .byTruncatingTail
-
-        metricContainer.translatesAutoresizingMaskIntoConstraints = false
-        metricContainer.backgroundColor = .secondarySystemGroupedBackground
-        metricContainer.layer.cornerRadius = 10
-
-        metricStack.translatesAutoresizingMaskIntoConstraints = false
-        metricStack.axis = .horizontal
-        metricStack.distribution = .fillEqually
-        metricStack.spacing = 2
-        metricContainer.addSubview(metricStack)
-
-        configureActionButton(transferButton, title: "转账", imageName: "arrow.left.arrow.right")
-        configureActionButton(privateMessageButton, title: "私信", imageName: "paperplane.fill")
-        setFollowState(.notFollowing)
-        transferButton.addTarget(self, action: #selector(transferTapped), for: .touchUpInside)
-        followButton.addTarget(self, action: #selector(followTapped), for: .touchUpInside)
-        privateMessageButton.addTarget(self, action: #selector(privateMessageTapped), for: .touchUpInside)
-
-        actionStack.translatesAutoresizingMaskIntoConstraints = false
-        actionStack.axis = .horizontal
-        actionStack.alignment = .fill
-        actionStack.distribution = .fillEqually
-        actionStack.spacing = 6
-        actionStack.addArrangedSubview(transferButton)
-        actionStack.addArrangedSubview(followButton)
-        actionStack.addArrangedSubview(privateMessageButton)
-
-        addSubview(avatarImageView)
-        addSubview(nameLabel)
-        addSubview(statusLabel)
-        addSubview(metricContainer)
-        addSubview(actionStack)
-        NSLayoutConstraint.activate([
-            avatarImageView.leadingAnchor.constraint(equalTo: layoutMarginsGuide.leadingAnchor),
-            avatarImageView.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            avatarImageView.widthAnchor.constraint(equalToConstant: 64),
-            avatarImageView.heightAnchor.constraint(equalToConstant: 64),
-
-            nameLabel.leadingAnchor.constraint(equalTo: avatarImageView.trailingAnchor, constant: 12),
-            nameLabel.centerYAnchor.constraint(equalTo: avatarImageView.centerYAnchor),
-            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: layoutMarginsGuide.trailingAnchor),
-
-            statusLabel.leadingAnchor.constraint(equalTo: layoutMarginsGuide.leadingAnchor),
-            statusLabel.topAnchor.constraint(equalTo: avatarImageView.bottomAnchor, constant: 8),
-            statusLabel.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
-
-            metricContainer.leadingAnchor.constraint(equalTo: layoutMarginsGuide.leadingAnchor),
-            metricContainer.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
-            metricContainer.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 10),
-            metricContainer.heightAnchor.constraint(equalToConstant: 64),
-
-            metricStack.leadingAnchor.constraint(equalTo: metricContainer.leadingAnchor, constant: 4),
-            metricStack.trailingAnchor.constraint(equalTo: metricContainer.trailingAnchor, constant: -4),
-            metricStack.topAnchor.constraint(equalTo: metricContainer.topAnchor, constant: 6),
-            metricStack.bottomAnchor.constraint(equalTo: metricContainer.bottomAnchor, constant: -6),
-
-            actionStack.leadingAnchor.constraint(equalTo: layoutMarginsGuide.leadingAnchor),
-            actionStack.trailingAnchor.constraint(equalTo: layoutMarginsGuide.trailingAnchor),
-            actionStack.topAnchor.constraint(equalTo: metricContainer.bottomAnchor, constant: 10),
-            actionStack.heightAnchor.constraint(equalToConstant: 34)
-        ])
-        setLoading()
-    }
-    private func configureActionButton(_ button: UIButton, title: String, imageName: String) {
-        var configuration = UIButton.Configuration.gray()
-        configuration.title = title
-        configuration.image = UIImage(systemName: imageName)
-        configuration.imagePadding = 4
-        configuration.baseBackgroundColor = .tertiarySystemFill
-        configuration.baseForegroundColor = .label
-        configuration.cornerStyle = .medium
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 10, bottom: 7, trailing: 10)
-        button.configuration = configuration
-        button.titleLabel?.font = .preferredFont(forTextStyle: .body)
-        button.titleLabel?.adjustsFontForContentSizeCategory = true
-    }
-
-    private func setActionsVisible(_ isVisible: Bool) {
-        actionStack.isHidden = !isVisible
-        actionStack.isUserInteractionEnabled = isVisible
-        onHeightNeedsUpdate?()
-    }
-
-    /// 对照官方 PWA：六个统计项一行等宽排布（card-block 的 space-between 等效实现）。
-    private func setMetrics(_ metrics: [ProfileMetric]) {
-        metricStack.arrangedSubviews.forEach {
-            metricStack.removeArrangedSubview($0)
-            $0.removeFromSuperview()
-        }
-        metricStack.axis = .horizontal
-        metricStack.distribution = .fillEqually
-        metricStack.spacing = 2
-        for metric in metrics {
-            metricStack.addArrangedSubview(ProfileMetricView(metric: metric))
-        }
-    }
-
-    @objc private func transferTapped() {
-        onTransferTapped?()
-    }
-
-    @objc private func followTapped() {
-        onFollowTapped?()
-    }
-
-    @objc private func privateMessageTapped() {
-        onPrivateMessageTapped?()
-    }
-
-    private static let placeholderMetrics: [ProfileMetric] = [
-        ProfileMetric(title: "等级", value: "-", image: UIImage(systemName: "diamond")),
-        ProfileMetric(title: "主题帖", value: "-", image: UIImage(systemName: "square.and.pencil")),
-        ProfileMetric(
-            title: "鸡腿",
-            value: "-",
-            image: ReactionIconRenderer.chickenLeg(pointSize: 18),
-            imageTintColor: .secondaryLabel
-        ),
-        ProfileMetric(title: "评论数", value: "-", image: UIImage(systemName: "text.bubble")),
-        ProfileMetric(title: "星辰", value: "-", image: UIImage(systemName: "wallet.pass")),
-        ProfileMetric(title: "粉丝", value: "-", image: UIImage(systemName: "dot.radiowaves.left.and.right"))
-    ]
-}
-
-private final class ProfileReadmeCell: UITableViewCell, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
-    static let reuseIdentifier = "ProfileReadmeCell"
-    private static let messageHandlerName = "nodeseekReadme"
-
-    var onLinkTapped: ((URL) -> Void)?
-    var onContentHeightChanged: ((CGFloat) -> Void)?
-
-    private lazy var readmeWebView: WKWebView = {
-        let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(self, name: Self.messageHandlerName)
-        return WKWebView(frame: .zero, configuration: configuration)
-    }()
-    private let emptyStateLabel = UILabel()
-    private var renderedMarkdown: String?
-    private var lastReportedContentHeight: CGFloat?
-    private var hasFinishedInitialDocument = false
-    /// README 在后台线程转换，回来时必须确认这份结果仍然对应最新一次配置。
-    private var markdownRenderToken = 0
-
-    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
-        super.init(style: style, reuseIdentifier: reuseIdentifier)
-        selectionStyle = .none
-        backgroundColor = .secondarySystemGroupedBackground
-        contentView.backgroundColor = .secondarySystemGroupedBackground
-
-        readmeWebView.translatesAutoresizingMaskIntoConstraints = false
-        readmeWebView.navigationDelegate = self
-        readmeWebView.uiDelegate = self
-        readmeWebView.scrollView.isScrollEnabled = false
-        readmeWebView.isOpaque = false
-        readmeWebView.backgroundColor = .clear
-        emptyStateLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyStateLabel.font = .preferredFont(forTextStyle: .subheadline)
-        emptyStateLabel.textColor = .secondaryLabel
-        emptyStateLabel.textAlignment = .center
-        emptyStateLabel.adjustsFontForContentSizeCategory = true
-        emptyStateLabel.numberOfLines = 2
-        emptyStateLabel.isHidden = true
-        contentView.addSubview(readmeWebView)
-        contentView.addSubview(emptyStateLabel)
-        NSLayoutConstraint.activate([
-            readmeWebView.leadingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.leadingAnchor),
-            readmeWebView.trailingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.trailingAnchor),
-            readmeWebView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
-            readmeWebView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
-            emptyStateLabel.leadingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.leadingAnchor),
-            emptyStateLabel.trailingAnchor.constraint(equalTo: contentView.layoutMarginsGuide.trailingAnchor),
-            emptyStateLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    deinit {
-        readmeWebView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageHandlerName)
-    }
-
-    func configure(markdown: String) {
-        let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-        emptyStateLabel.isHidden = true
-        readmeWebView.isHidden = false
-        guard renderedMarkdown != trimmed else { return }
-        renderedMarkdown = trimmed
-        lastReportedContentHeight = nil
-        hasFinishedInitialDocument = false
-        // README 是任意长度的远程文本，转换要跑近十个正则并多次遍历整段字符串。
-        // 这里在 @MainActor 上，直接在调用线程做会卡住主线程，放到后台算完再回主线程装载。
-        let renderToken = markdownRenderToken &+ 1
-        markdownRenderToken = renderToken
-        Task { [weak self] in
-            let document = await Task.detached(priority: .userInitiated) {
-                Self.htmlDocument(for: trimmed)
-            }.value
-            guard let self, self.markdownRenderToken == renderToken, self.renderedMarkdown == trimmed else { return }
-            self.readmeWebView.loadHTMLString(document, baseURL: NodeSeekSite.baseURL)
-        }
-    }
-
-    func configureEmptyState(message: String) {
-        renderedMarkdown = nil
-        lastReportedContentHeight = nil
-        hasFinishedInitialDocument = false
-        readmeWebView.stopLoading()
-        readmeWebView.isHidden = true
-        emptyStateLabel.text = message
-        emptyStateLabel.isHidden = false
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        hasFinishedInitialDocument = true
-        reportContentHeight()
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        // 渲染失败时回退纯文本，避免整段空白。
-        AppLog.warning(.account, "Readme WebView 渲染失败: \(error.localizedDescription)")
-        fallbackToPlainTextIfNeeded()
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        AppLog.warning(.account, "Readme WebView 导航失败: \(error.localizedDescription)")
-        fallbackToPlainTextIfNeeded()
-    }
-
-    private func fallbackToPlainTextIfNeeded() {
-        guard let markdown = renderedMarkdown, markdown.isEmpty == false else { return }
-        readmeWebView.isHidden = true
-        emptyStateLabel.text = markdown
-        emptyStateLabel.isHidden = false
-        emptyStateLabel.numberOfLines = 0
-        report(height: 0)
-        onContentHeightChanged?(200)
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == Self.messageHandlerName,
-              let number = message.body as? NSNumber else {
-            return
-        }
-        report(height: number.doubleValue)
-    }
-
-    private func reportContentHeight() {
-        readmeWebView.evaluateJavaScript("Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)") { [weak self] result, _ in
-            guard let self, let number = result as? NSNumber else { return }
-            self.report(height: number.doubleValue)
-        }
-    }
-
-    private func report(height rawHeight: Double) {
-        let height = max(CGFloat(rawHeight) + 12, 64)
-        guard abs((self.lastReportedContentHeight ?? 0) - height) > 1 else { return }
-        self.lastReportedContentHeight = height
-        self.onContentHeightChanged?(height)
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-    ) {
-        guard let url = navigationAction.request.url else {
-            decisionHandler(.allow)
-            return
-        }
-        // 用户点击的链接永远优先分流（含 t.me / tg:// Telegram 唤起）；
-        // 非点击型主框架导航（初始 loadHTMLString 等）才放行给内嵌 WebView。
-        if navigationAction.navigationType == .linkActivated {
-            onLinkTapped?(url)
-            decisionHandler(.cancel)
-            return
-        }
-        let isMainFrameLink = navigationAction.targetFrame?.isMainFrame == true
-        let shouldOpenInsideApp = isMainFrameLink && hasFinishedInitialDocument
-        guard shouldOpenInsideApp else {
-            decisionHandler(.allow)
-            return
-        }
-        onLinkTapped?(url)
-        decisionHandler(.cancel)
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        createWebViewWith configuration: WKWebViewConfiguration,
-        for navigationAction: WKNavigationAction,
-        windowFeatures: WKWindowFeatures
-    ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            onLinkTapped?(url)
-        }
-        return nil
-    }
-
-    nonisolated private static func htmlDocument(for content: String) -> String {
-        let body: String
-        if containsStructuralHTML(content) {
-            // 还原转义标签后再渲染。结构化 HTML 与 markdown 常混排（站点编辑器
-            // 允许 <div> 与 [文本](url) 共存），HTML 分支也必须转换裸 markdown
-            // 链接，否则混排段落里的链接全是死文本（README 链接不能点的另一半根因）。
-            let unescaped = content
-                .replacingOccurrences(of: "&lt;", with: "<")
-                .replacingOccurrences(of: "&gt;", with: ">")
-                .replacingOccurrences(of: "&amp;amp;", with: "&amp;")
-            body = convertingMarkdownLinks(in: unescaped)
-        } else {
-            body = markdownToHTML(content)
-        }
-        return """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"><style>
-        :root{color-scheme:light dark}
-        body{font-family:-apple-system;font-size:15px;line-height:1.5;margin:0;padding:8px 0;color:#000;word-wrap:break-word;overflow-wrap:break-word}
-        @media(prefers-color-scheme:dark){body{color:#fff}}
-        a{color:#0A84FF;text-decoration:none} img{display:block;max-width:100%;height:auto;margin:4px 0}.dynamic-embed{display:block;width:100%;height:140px;border:0;margin:4px 0}
-        table{max-width:100%;border-collapse:collapse}td,th{border:1px solid #999;padding:4px 8px}
-        </style></head><body>\(body)\(heightObserverScript)</body></html>
-        """
-    }
-
-    nonisolated(unsafe) private static let structuralHTMLPattern = try! NSRegularExpression(
-        pattern: #"<(?:div|section|table|style|script|center|font|h[1-6]|ul|ol|li|blockquote|pre|hr|form|iframe|marquee|tbody|tr|td|th)[\s>]"#,
-        options: [.caseInsensitive]
-    )
-
-    // README 转换在每次资料页渲染时执行，正则必须只编译一次。
-    // 原来这些 pattern 都是现场 `try? NSRegularExpression(...)` 构造。
-    nonisolated(unsafe) private static let markdownImagePattern = try? NSRegularExpression(
-        pattern: "!\\[([^\\]]*)\\]\\((https://[^\\s\\)]+)\\)",
-        options: []
-    )
-    nonisolated(unsafe) private static let markdownLinkPattern = try? NSRegularExpression(
-        pattern: "\\[([^\\]]+)\\]\\(([^\\)]+)\\)",
-        options: []
-    )
-    nonisolated(unsafe) private static let bareURLPattern = try? NSRegularExpression(
-        pattern: "(?<![\"'=>>(])(https?://[a-zA-Z0-9._~:/?#@!$'()*+,;=%-]+)",
-        options: []
-    )
-    nonisolated(unsafe) private static let fencedCodePattern = try? NSRegularExpression(
-        pattern: "```[a-zA-Z0-9_+-]*\\n([\\s\\S]*?)```"
-    )
-    nonisolated(unsafe) private static let iframeEmbedPattern = try? NSRegularExpression(
-        pattern: "(?s)&lt;iframe\\b.*?\\bsrc\\s*=\\s*[\\\"'](https://[^\\\"'\\s]+)[\\\"'].*?&gt;(?:\\s*&lt;/iframe&gt;)?",
-        options: []
-    )
-    nonisolated(unsafe) private static let boldPattern = try? NSRegularExpression(pattern: "\\*\\*([^*]+)\\*\\*", options: [])
-    nonisolated(unsafe) private static let italicPattern = try? NSRegularExpression(
-        pattern: "(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)",
-        options: []
-    )
-    nonisolated(unsafe) private static let strikePattern = try? NSRegularExpression(pattern: "~~([^~\\n]+)~~", options: [])
-    nonisolated(unsafe) private static let inlineCodePattern = try? NSRegularExpression(pattern: "`([^`\\n]+)`", options: [])
-
-    /// 把裸的 markdown 链接/图片转成可点的 <a>/<img>。
-    /// 顺序关键：先图片、再 markdown 链接、最后裸网址——若裸网址先跑，
-    /// 会把 `[文字](url)` 里的 url 先包成 <a>，后续 markdown 转换再包一层，
-    /// 产生 href="<a href=..." 的嵌套非法 HTML（链接显示异常且不可点）。
-    /// 裸网址匹配排除已在属性（" ' =）、锚点文本（>）或 markdown 括号内（(）的地址。
-    nonisolated private static func convertingMarkdownLinks(in html: String) -> String {
-        var result = html
-        if let imageRegex = markdownImagePattern {
-            result = imageRegex.stringByReplacingMatches(
-                in: result,
-                options: [],
-                range: NSRange(result.startIndex..., in: result),
-                withTemplate: "<img src=\"$2\" alt=\"$1\">"
-            )
-        }
-        if let linkRegex = markdownLinkPattern {
-            result = linkRegex.stringByReplacingMatches(
-                in: result,
-                options: [],
-                range: NSRange(result.startIndex..., in: result),
-                withTemplate: "<a href=\"$2\">$1</a>"
-            )
-        }
-        // 裸网址（站点编辑器允许不套 markdown 语法直接贴 URL）。
-        if let bareURLRegex = bareURLPattern {
-            let nsResult = result as NSString
-            let fullRange = NSRange(location: 0, length: nsResult.length)
-            var rebuilt = ""
-            var cursor = 0
-            for match in bareURLRegex.matches(in: result, options: [], range: fullRange) {
-                rebuilt += nsResult.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-                let url = nsResult.substring(with: match.range)
-                rebuilt += "<a href=\"\(url)\">\(url)</a>"
-                cursor = match.range.location + match.range.length
-            }
-            rebuilt += nsResult.substring(from: cursor)
-            result = rebuilt
-        }
-        return result
-    }
-
-    nonisolated private static func containsStructuralHTML(_ text: String) -> Bool {
-        // 站点接口返回的文本里 HTML 标签常以 &lt; 转义形态出现，
-        // 直接原样渲染会整段不可读；出现转义标签时先还原再判定。
-        let unescaped = text
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&amp;", with: "&")
-        let range = NSRange(unescaped.startIndex..., in: unescaped)
-        let hasRealTags = structuralHTMLPattern.firstMatch(in: unescaped, options: [], range: range) != nil
-        return hasRealTags
-    }
-
-    nonisolated private static let heightObserverScript = """
-    <script>
-    (() => {
-      const handlerName = 'nodeseekReadme';
-      let scheduled = false;
-      const report = () => {
-        if (scheduled) return;
-        scheduled = true;
-        requestAnimationFrame(() => {
-          scheduled = false;
-          const height = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
-          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[handlerName]) {
-            window.webkit.messageHandlers[handlerName].postMessage(height);
-          }
-        });
-      };
-      window.addEventListener('load', report);
-      setTimeout(report, 300);
-      setTimeout(report, 1500);
-      setTimeout(report, 3000);
-      if (document.images && document.images.length) {
-        Array.prototype.forEach.call(document.images, (image) => {
-          image.addEventListener('load', report);
-          image.addEventListener('error', report);
-        });
-      }
-      if (window.MutationObserver) {
-        new MutationObserver(report).observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
-      }
-    })();
-    </script>
-    """
-
-    nonisolated private static func markdownToHTML(_ markdown: String) -> String {
-        var html = markdown
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-
-        // 围栏代码块先摘出占位，避免内部内容被后续行内转换污染。
-        var codeBlocks: [String] = []
-        if let fenceRegex = fencedCodePattern {
-            let nshtml = html as NSString
-            let fullRange = NSRange(html.startIndex..., in: html)
-            let matches = fenceRegex.matches(in: html, options: [], range: fullRange)
-            for match in matches {
-                codeBlocks.append(nshtml.substring(with: match.range(at: 1)))
-            }
-            for match in matches.reversed() {
-                let index = matches.firstIndex(of: match) ?? 0
-                html = nshtml.replacingCharacters(in: match.range, with: "\u{E000}NSCODE\(index)\u{E001}")
-            }
-        }
-
-        if let iframeRegex = iframeEmbedPattern {
-            html = iframeRegex.stringByReplacingMatches(
-                in: html,
-                options: [],
-                range: NSRange(html.startIndex..., in: html),
-                withTemplate: "<iframe class=\"dynamic-embed\" src=\"$1\" loading=\"lazy\"></iframe>"
-            )
-        }
-        html = convertingMarkdownLinks(in: html)
-        html = renderHeaders(in: html)
-        if let boldRegex = boldPattern {
-            html = boldRegex.stringByReplacingMatches(
-                in: html,
-                options: [],
-                range: NSRange(html.startIndex..., in: html),
-                withTemplate: "<strong>$1</strong>"
-            )
-        }
-        if let italicRegex = italicPattern {
-            html = italicRegex.stringByReplacingMatches(
-                in: html,
-                options: [],
-                range: NSRange(html.startIndex..., in: html),
-                withTemplate: "<em>$1</em>"
-            )
-        }
-        if let strikeRegex = strikePattern {
-            html = strikeRegex.stringByReplacingMatches(
-                in: html,
-                options: [],
-                range: NSRange(html.startIndex..., in: html),
-                withTemplate: "<del>$1</del>"
-            )
-        }
-        if let inlineCodeRegex = inlineCodePattern {
-            html = inlineCodeRegex.stringByReplacingMatches(
-                in: html,
-                options: [],
-                range: NSRange(html.startIndex..., in: html),
-                withTemplate: "<code style=\"background:rgba(128,128,128,0.16);padding:1px 4px;border-radius:3px;\">$1</code>"
-            )
-        }
-
-        // 列表 / 引用 / 分割线：逐行分组后整块输出（不产生内部换行，避免被 <br> 污染）。
-        html = Self.renderLineBlocks(in: html)
-
-        html = html.replacingOccurrences(of: "\n", with: "<br>")
-
-        // 还原围栏代码块：<pre> 内保留原始换行。
-        for (index, code) in codeBlocks.enumerated() {
-            let token = "\u{E000}NSCODE\(index)\u{E001}"
-            let escaped = code
-                .replacingOccurrences(of: "&", with: "&amp;")
-                .replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;")
-            html = html.replacingOccurrences(
-                of: token,
-                with: "<pre style=\"background:rgba(128,128,128,0.14);padding:8px;border-radius:6px;overflow-x:auto;white-space:pre\"><code>\(escaped)</code></pre>"
-            )
-        }
-        return html
-    }
-
-    /// 把连续的列表行 / 引用行 / 分割线分组渲染为整块 HTML。
-    nonisolated private static func renderLineBlocks(in text: String) -> String {
-        var outputLines: [String] = []
-        var listBuffer: [String] = []
-        var listOrdered = false
-        var quoteBuffer: [String] = []
-
-        func flushList() {
-            guard listBuffer.isEmpty == false else { return }
-            let tag = listOrdered ? "ol" : "ul"
-            outputLines.append("<\(tag) style=\"margin:4px 0;padding-left:22px\">"
-                + listBuffer.map({ "<li>\($0)</li>" }).joined()
-                + "</\(tag)>")
-            listBuffer.removeAll()
-        }
-        func flushQuote() {
-            guard quoteBuffer.isEmpty == false else { return }
-            outputLines.append("<blockquote style=\"margin:4px 0;padding:4px 10px;border-left:3px solid rgba(128,128,128,0.5);color:inherit\">"
-                + quoteBuffer.joined(separator: "<br>")
-                + "</blockquote>")
-            quoteBuffer.removeAll()
-        }
-
-        for rawLine in text.components(separatedBy: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            let trimmed = line.dropFirst(1).trimmingCharacters(in: .whitespaces)
-            if line == "---" || line == "***" || line == "___" {
-                flushList(); flushQuote()
-                outputLines.append("<hr style=\"border:0;border-top:1px solid rgba(128,128,128,0.4)\">")
-                continue
-            }
-            if line.hasPrefix("- ") || line.hasPrefix("* ") {
-                flushQuote()
-                if listBuffer.isEmpty {
-                    listOrdered = false
-                } else if listOrdered {
-                    flushList()
-                }
-                listBuffer.append(trimmed)
-                continue
-            }
-            if line.hasPrefix("> ") || line == ">" {
-                flushList()
-                quoteBuffer.append(String(line.dropFirst(line.hasPrefix("> ") ? 2 : 1)))
-                continue
-            }
-            let ordered = Self.matchOrderedListItem(line)
-            if let item = ordered {
-                flushQuote()
-                if listBuffer.isEmpty { listOrdered = true }
-                if listOrdered == false, listBuffer.isEmpty == false { flushList() }
-                listBuffer.append(item)
-                continue
-            }
-            flushList(); flushQuote()
-            outputLines.append(line)
-        }
-        flushList(); flushQuote()
-        return outputLines.joined(separator: "\n")
-    }
-
-    nonisolated private static func matchOrderedListItem(_ line: String) -> String? {
-        guard let spaceIndex = line.firstIndex(of: " ") else { return nil }
-        let marker = line[line.startIndex..<spaceIndex]
-        guard marker.hasSuffix("."), marker.dropLast().allSatisfy(\.isNumber), marker.count <= 4 else { return nil }
-        return line[spaceIndex...].dropFirst().trimmingCharacters(in: .whitespaces)
-    }
-
-    nonisolated private static func renderHeaders(in text: String) -> String {
-        text.components(separatedBy: "\n").map { line in
-            let leading = line.prefix(while: { $0 == " " || $0 == "\t" })
-            let body = line.dropFirst(leading.count)
-            var level = 0
-            for character in body {
-                guard character == "#", level < 6 else { break }
-                level += 1
-            }
-            guard level > 0 else { return line }
-            let after = body.dropFirst(level)
-            guard let first = after.first, first == " " || first == "\t" else { return line }
-            let content = after.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
-            guard content.isEmpty == false else { return line }
-            return "\(leading)<h\(level)>\(content)</h\(level)>"
-        }.joined(separator: "\n")
-    }
-}
-private struct ProfileMetric {
-    let title: String
-    let value: String
-    let image: UIImage?
-    let imageTintColor: UIColor?
-    let onTap: (() -> Void)?
-
-    init(
-        title: String,
-        value: String,
-        image: UIImage?,
-        imageTintColor: UIColor? = nil,
-        onTap: (() -> Void)? = nil
-    ) {
-        self.title = title
-        self.value = value
-        self.image = image
-        self.imageTintColor = imageTintColor
-        self.onTap = onTap
-    }
-
-}
-
-private final class ProfileMetricView: UIView {
-    private let imageView = UIImageView()
-    private let textLabel = UILabel()
-    private let valueLabel = UILabel()
-    private let contentStack = UIStackView()
-
-    private let imageTintColor: UIColor?
-    private let onTap: (() -> Void)?
-
-    init(metric: ProfileMetric) {
-        imageTintColor = metric.imageTintColor
-        onTap = metric.onTap
-        super.init(frame: .zero)
-        imageView.image = metric.image
-        textLabel.text = metric.title
-        valueLabel.text = metric.value
-        accessibilityLabel = "\(metric.title) \(metric.value)"
-        accessibilityTraits = metric.onTap == nil ? .staticText : .button
-        setupUI()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    /// 对照官方 PWA 的 card-item：图标+数值一行居中，标题小字在下，等宽小卡。
-    private func setupUI() {
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        imageView.tintColor = imageTintColor ?? .secondaryLabel
-        imageView.contentMode = .scaleAspectFit
-
-        valueLabel.translatesAutoresizingMaskIntoConstraints = false
-        valueLabel.font = .preferredFont(forTextStyle: .subheadline)
-        valueLabel.textColor = .label
-        valueLabel.textAlignment = .center
-        valueLabel.adjustsFontForContentSizeCategory = true
-        valueLabel.adjustsFontSizeToFitWidth = true
-        valueLabel.minimumScaleFactor = 0.66
-        valueLabel.lineBreakMode = .byTruncatingTail
-
-        textLabel.translatesAutoresizingMaskIntoConstraints = false
-        textLabel.font = .preferredFont(forTextStyle: .caption2)
-        textLabel.textColor = .secondaryLabel
-        textLabel.textAlignment = .center
-        textLabel.adjustsFontForContentSizeCategory = true
-        textLabel.lineBreakMode = .byTruncatingTail
-
-        contentStack.translatesAutoresizingMaskIntoConstraints = false
-        contentStack.axis = .vertical
-        contentStack.alignment = .center
-        contentStack.spacing = 3
-        contentStack.addArrangedSubview(imageView)
-        contentStack.addArrangedSubview(valueLabel)
-        contentStack.addArrangedSubview(textLabel)
-        addSubview(contentStack)
-        if onTap != nil {
-            isUserInteractionEnabled = true
-            addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(metricTapped)))
-        }
-        NSLayoutConstraint.activate([
-            contentStack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            contentStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            contentStack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 1),
-            contentStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -1),
-            valueLabel.leadingAnchor.constraint(equalTo: contentStack.leadingAnchor),
-            valueLabel.trailingAnchor.constraint(equalTo: contentStack.trailingAnchor),
-            textLabel.leadingAnchor.constraint(equalTo: contentStack.leadingAnchor),
-            textLabel.trailingAnchor.constraint(equalTo: contentStack.trailingAnchor),
-            imageView.widthAnchor.constraint(equalToConstant: 16),
-            imageView.heightAnchor.constraint(equalToConstant: 16)
-        ])
-    }
-
-    @objc private func metricTapped() {
-        onTap?()
     }
 }

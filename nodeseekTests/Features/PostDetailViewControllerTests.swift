@@ -3665,6 +3665,114 @@ struct PostDetailLoginViewControllerTests {
         #expect(presenter.sentReplyContent?.contains("第二段") == false)
     }
 
+    /// 编辑自己的楼层：预填站点原文（markdown），发送键走 edit-comment，
+    /// 并且不能拼上 @某人 前缀或引用块——那正是"编辑变成又发一层"的成因。
+    @Test func editCommentPrefillsSourceMarkdownAndSubmitsRawText() async throws {
+        let presenter = SpyPostDetailPresenter()
+        let viewController = PostDetailViewController(
+            presenter: presenter,
+            accountRefresher: StubPostDetailAccountRefresher(isLoggedIn: true)
+        )
+        let comment = Comment(
+            id: "9835758",
+            anchorID: "12",
+            authorName: "Zeu1s",
+            avatarURL: nil,
+            floorText: "#12",
+            createdAtText: "1min ago",
+            contentHTML: "<p>纯文本兜底</p>",
+            sourceMarkdown: " :xhj001: 原文"
+        )
+
+        viewController.loadViewIfNeeded()
+        viewController.render(detail: PostDetail(
+            id: "703863",
+            title: "详情标题",
+            authorName: "ipv4",
+            avatarURL: nil,
+            metadataText: "刚刚",
+            contentHTML: "<p>正文</p>",
+            comments: [],
+        ))
+        await waitForDetailContent(in: viewController, expectedRowCount: 1)
+
+        viewController.handleEditComment(comment)
+        await Task.yield()
+
+        #expect(viewController.replyTextView.text == " :xhj001: 原文")
+        #expect(viewController.editingComment?.id == "9835758")
+
+        let sendButton = try #require(viewController.view.firstButton(accessibilityIdentifier: "post-detail-reply-send-button"))
+        #expect(sendButton.configuration?.title == "保存")
+
+        sendButton.sendActions(for: .touchUpInside)
+        await Task.yield()
+
+        #expect(presenter.sentReplyEditCommentID == "9835758")
+        #expect(presenter.sentReplyContent == ":xhj001: 原文")
+
+        viewController.finishReplySubmission()
+        #expect(viewController.editingComment == nil)
+        #expect(sendButton.configuration?.title == "发送")
+    }
+
+    /// 真机崩过：模型已经换成 10 行，底层表还停在骨架那 5 行（1 + 4 条骨架），
+    /// 拿模型算出的 row 直接滚底层表，ASTableView 的 validateIndexPath 会抛
+    /// NSInternalInconsistencyException（invalid item 9 in section 0, item count = 5）。
+    /// 越狱机的左滑返回会吃掉所有横向手势 → 弹出只能用点击，且热区就是停靠时露出的那一条。
+    @Test func floatingControlsStartDockedAndTapPopsThemOut() async throws {
+        let viewController = PostDetailViewController(
+            presenter: SpyPostDetailPresenter(),
+            accountRefresher: StubPostDetailAccountRefresher(isLoggedIn: true)
+        )
+        viewController.loadViewIfNeeded()
+        viewController.render(detail: PostDetail(
+            id: "703863",
+            title: "详情标题",
+            authorName: "ipv4",
+            avatarURL: nil,
+            metadataText: "刚刚",
+            contentHTML: "<p>正文</p>",
+            comments: [],
+        ))
+        await waitForDetailContent(in: viewController, expectedRowCount: 1)
+
+        // 默认停靠：按键让位给"点一下弹出"
+        #expect(viewController.isFloatingDocked)
+        #expect(viewController.floatingReplyPanel.isUserInteractionEnabled == false)
+        #expect(viewController.floatingDockTapRecognizer.isEnabled)
+
+        viewController.floatingDockTapped()
+        #expect(viewController.isFloatingDocked == false)
+        #expect(viewController.floatingReplyPanel.isUserInteractionEnabled)
+        #expect(viewController.floatingDockTapRecognizer.isEnabled == false)
+        #expect(viewController.floatingReplyPanel.alpha == 1)
+
+        // 任何动作都立刻收回
+        viewController.noteFloatingUserAction("测试动作")
+        #expect(viewController.isFloatingDocked)
+        #expect(viewController.floatingDockTapRecognizer.isEnabled)
+    }
+
+    @Test func scrollDetailTableIgnoresRowTheUnderlyingTableDoesNotHaveYet() async throws {
+        let viewController = PostDetailViewController(
+            presenter: SpyPostDetailPresenter(),
+            accountRefresher: StubPostDetailAccountRefresher(isLoggedIn: true)
+        )
+        viewController.loadViewIfNeeded()
+
+        func rowCount() -> Int {
+            let table = viewController.tableNode.view
+            return table.numberOfSections > 0 ? table.numberOfRows(inSection: 0) : 0
+        }
+
+        let before = rowCount()
+        viewController.scrollDetailTable(toRow: before + 4, position: .middle, animated: false)
+        try await Task.sleep(nanoseconds: 250_000_000)
+
+        #expect(rowCount() == before)
+    }
+
     @Test func hiddenReplyContextCanCollapseWithoutRequiredPaddingConflict() throws {
         let viewController = PostDetailViewController(
             presenter: SpyPostDetailPresenter(),
@@ -4254,6 +4362,7 @@ private final class SpyPostDetailPresenter: PostDetailPresenterProtocol {
     private(set) var didApproachCommentEndCount = 0
     private(set) var didTapRefreshCommentsAtEndCount = 0
     private(set) var sentReplyContent: String?
+    private(set) var sentReplyEditCommentID: String?
     private(set) var didTapFavoriteCount = 0
     private(set) var didTapPostLikeCount = 0
     private(set) var didTapPostChickenLegCount = 0
@@ -4282,8 +4391,9 @@ private final class SpyPostDetailPresenter: PostDetailPresenterProtocol {
         didTapRefreshCommentsAtEndCount += 1
     }
 
-    func didTapSendReply(content: String) {
+    func didTapSendReply(content: String, editCommentID: String?) {
         sentReplyContent = content
+        sentReplyEditCommentID = editCommentID
     }
 
     func didTapFavorite() {

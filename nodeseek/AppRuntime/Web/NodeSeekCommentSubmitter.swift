@@ -36,10 +36,12 @@ struct CommentAutomationResponse: Equatable, Sendable {
 
 protocol CommentSubmissionAutomating: AnyObject {
     func submitComment(postID: Int, content: String, referer: URL) async throws -> CommentAutomationResponse
+    func submitCommentEdit(commentID: Int, content: String, referer: URL) async throws -> CommentAutomationResponse
 }
 
 enum NodeSeekCommentSubmitterError: LocalizedError, Equatable {
     case invalidPostID
+    case invalidCommentID
     case serverMessage(String)
     case httpStatus(Int)
     case challengeRequired(String)
@@ -49,6 +51,8 @@ enum NodeSeekCommentSubmitterError: LocalizedError, Equatable {
         switch self {
         case .invalidPostID:
             return "帖子 ID 无效，无法发表评论。"
+        case .invalidCommentID:
+            return "楼层 ID 无效，无法编辑评论。"
         case .serverMessage(let message):
             return message
         case .httpStatus(let statusCode):
@@ -84,17 +88,41 @@ final class NodeSeekCommentSubmitter {
             content: content,
             referer: referer
         )
-        AppLog.info(.postDetail, "Submitter 自动化返回: postID=\(numericPostID), ok=\(response.ok), status=\(response.statusCode.map(String.init) ?? "nil"), reason=\(response.reason), message=\(response.message ?? "nil"), bodyLength=\(response.body?.count ?? 0), diagnosticsCount=\(response.diagnostics.count), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+        return try validated(response, target: "postID=\(numericPostID)", startedAt: startedAt)
+    }
+
+    func submitCommentEdit(commentID: String, content: String, referer: URL) async throws -> CommentSubmitResponse {
+        let startedAt = Date()
+        AppLog.info(.postDetail, "Submitter 收到评论编辑: commentID=\(commentID), contentLength=\(content.count), referer=\(referer.absoluteString)")
+        guard let numericCommentID = Int(commentID) else {
+            AppLog.error(.postDetail, "Submitter 中止评论编辑: commentID 无法转 Int, commentID=\(commentID)")
+            throw NodeSeekCommentSubmitterError.invalidCommentID
+        }
+
+        let response = try await automation.submitCommentEdit(
+            commentID: numericCommentID,
+            content: content,
+            referer: referer
+        )
+        return try validated(response, target: "commentID=\(numericCommentID)", startedAt: startedAt)
+    }
+
+    private func validated(
+        _ response: CommentAutomationResponse,
+        target: String,
+        startedAt: Date
+    ) throws -> CommentSubmitResponse {
+        AppLog.info(.postDetail, "Submitter 自动化返回: \(target), ok=\(response.ok), status=\(response.statusCode.map(String.init) ?? "nil"), reason=\(response.reason), message=\(response.message ?? "nil"), bodyLength=\(response.body?.count ?? 0), diagnosticsCount=\(response.diagnostics.count), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
 
         if response.reason == "challenge" {
-            AppLog.warning(.postDetail, "Submitter 识别为挑战页: postID=\(numericPostID), message=\(response.message ?? "nil")")
+            AppLog.warning(.postDetail, "Submitter 识别为挑战页: \(target), message=\(response.message ?? "nil")")
             throw NodeSeekCommentSubmitterError.challengeRequired(
                 response.message ?? "站点当前返回了拦截页面，请稍后重试。"
             )
         }
 
         if let statusCode = response.statusCode, !(200..<300).contains(statusCode) {
-            AppLog.warning(.postDetail, "Submitter 收到非 2xx 状态: postID=\(numericPostID), status=\(statusCode), message=\(response.message ?? "nil")")
+            AppLog.warning(.postDetail, "Submitter 收到非 2xx 状态: \(target), status=\(statusCode), message=\(response.message ?? "nil")")
             if let message = response.message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
                 throw NodeSeekCommentSubmitterError.serverMessage(message)
             }
@@ -102,14 +130,14 @@ final class NodeSeekCommentSubmitter {
         }
 
         guard response.ok else {
-            AppLog.warning(.postDetail, "Submitter 自动化标记失败: postID=\(numericPostID), reason=\(response.reason), message=\(response.message ?? "nil")")
+            AppLog.warning(.postDetail, "Submitter 自动化标记失败: \(target), reason=\(response.reason), message=\(response.message ?? "nil")")
             if let message = response.message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
                 throw NodeSeekCommentSubmitterError.serverMessage(message)
             }
             throw NodeSeekCommentSubmitterError.pageAutomationFailed(Self.message(forAutomationReason: response.reason))
         }
 
-        AppLog.info(.postDetail, "Submitter 回复提交成功: postID=\(numericPostID), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+        AppLog.info(.postDetail, "Submitter 提交成功: \(target), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
         return CommentSubmitResponse(message: response.message)
     }
 
@@ -143,6 +171,14 @@ final class WebViewCommentSubmissionAutomator: CommentSubmissionAutomating {
         AppLog.info(.webView, "WebViewCommentSubmissionAutomator 开始: postID=\(postID), contentLength=\(content.count), referer=\(referer.absoluteString)")
         let response = try await client.submitComment(postID: postID, content: content, referer: referer)
         AppLog.info(.webView, "WebViewCommentSubmissionAutomator 结束: postID=\(postID), ok=\(response.ok), reason=\(response.reason), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+        return response
+    }
+
+    func submitCommentEdit(commentID: Int, content: String, referer: URL) async throws -> CommentAutomationResponse {
+        let startedAt = Date()
+        AppLog.info(.webView, "WebViewCommentSubmissionAutomator 编辑开始: commentID=\(commentID), contentLength=\(content.count), referer=\(referer.absoluteString)")
+        let response = try await client.submitCommentEdit(commentID: commentID, content: content, referer: referer)
+        AppLog.info(.webView, "WebViewCommentSubmissionAutomator 编辑结束: commentID=\(commentID), ok=\(response.ok), reason=\(response.reason), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
         return response
     }
 }

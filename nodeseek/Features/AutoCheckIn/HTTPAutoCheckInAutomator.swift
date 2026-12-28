@@ -88,7 +88,11 @@ final class HTTPAutoCheckInAutomator: AutoCheckInWebAutomating {
         components?.queryItems = queryItems
         var request = URLRequest(url: components?.url ?? baseURL.appendingPathComponent(path))
         request.httpMethod = method
-        WebRequestFingerprint.applyJSONHeaders(to: &request, referer: NodeSeekSite.boardURL)
+        if method.uppercased() == "GET" {
+            WebRequestFingerprint.applyJSONHeaders(to: &request, referer: NodeSeekSite.boardURL)
+        } else {
+            WebRequestFingerprint.applyJSONWriteHeaders(to: &request, referer: NodeSeekSite.boardURL)
+        }
         return request
     }
 

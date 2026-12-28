@@ -114,6 +114,29 @@ struct HiddenWebViewCommentSubmissionClient {
             return response
         }
     }
+
+    func submitCommentEdit(commentID: Int, content: String, referer: URL) async throws -> CommentAutomationResponse {
+        let startedAt = Date()
+        AppLog.info(.webView, "HiddenWebViewCommentSubmissionClient 收到评论编辑: commentID=\(commentID), contentLength=\(content.count), referer=\(referer.absoluteString)")
+        return try await withPostActionHiddenWebViewLoader(
+            logMessage: "准备通过隐藏 WebView 提交评论编辑: commentID=\(commentID), referer=\(referer.absoluteString)"
+        ) { loader in
+            let response = try await loader.submitCommentEdit(
+                pageURL: referer,
+                commentID: commentID,
+                content: content,
+                timeoutInterval: self.timeoutInterval
+            )
+            HiddenWebViewPostActionPageScheduler.refreshAfterSuccessfulAction(
+                pageURL: referer,
+                timeoutInterval: self.timeoutInterval,
+                actionName: "评论编辑",
+                succeeded: response.ok
+            )
+            AppLog.info(.webView, "HiddenWebViewCommentSubmissionClient 评论编辑结束: commentID=\(commentID), ok=\(response.ok), reason=\(response.reason), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+            return response
+        }
+    }
 }
 
 struct HiddenWebViewPostCollectionClient {

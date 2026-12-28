@@ -37,22 +37,15 @@ final class NodeSeekUserContentClient {
         let rows = try Self.requireRows(in: root, preferredNames: ["collections", "collectionList", "list", "data"])
         Self.logFirstRowKeys("收藏", rows)
         return rows.compactMap { row in
-            let sources = Self.postSources(in: row)
-            let authorSources = Array(sources.reversed())
-            let metricSources = Self.metricSources(in: row)
-            guard let title = Self.string(sources, ["title", "post_title", "subject"]),
-                  let postID = Self.int(sources, ["post_id", "postId", "pid", "id"]) else { return nil }
+            // 接口实测（真机日志首行键名）只回 post_id / rank / title 三个键，
+            // 与主题帖接口一致：此前为作者与统计准备的候选键名全是死代码，
+            // 按实测键名精确解码；统计靠逐帖补抓详情补齐。
+            guard let postID = Self.int(row, ["post_id"]),
+                  let title = Self.string(row, ["title"]) else { return nil }
             return UserCollectionRecord(
                 title: title,
                 postID: postID,
-                rank: Self.int(sources, ["rank"]) ?? 0,
-                authorName: Self.string(authorSources, ["author_name", "member_name", "username", "user_name", "author", "commenter_name", "name"]),
-                avatarURL: Self.string(authorSources, ["avatar", "avatar_url", "avatar_path"]).flatMap {
-                    URL(string: $0, relativeTo: self.baseURL)?.absoluteURL
-                },
-                viewCount: Self.metricInt(metricSources, ["view_count", "viewCount", "viewNum", "viewNumber", "views", "view", "click", "nView", "n_view", "n_views", "view_num", "click_count", "post_views", "post_view_count"]),
-                replyCount: Self.metricInt(metricSources, ["reply_count", "replyCount", "replyNum", "replies", "comments", "comment_count", "commentCount", "commentNum", "nComment", "n_comment", "n_reply", "reply", "comment_num", "reply_num", "post_comments", "post_reply_count"]),
-                lastActivityText: Self.string(sources, ["last_reply_time", "last_reply_time_str", "last_activity", "last_activity_str", "updated_at", "last_comment_time"])
+                rank: Self.int(row, ["rank"]) ?? 0
             )
         }
     }
@@ -70,15 +63,14 @@ final class NodeSeekUserContentClient {
         let rows = try Self.requireRows(in: root, preferredNames: ["comments", "commentList", "list", "data"])
         Self.logFirstRowKeys("主题帖评论", rows)
         return rows.compactMap { row in
-            let postSources = Self.postSources(in: row)
-            let commentSources = Self.commentSources(in: row)
-            guard let postID = Self.int(postSources, ["post_id", "postId", "pid", "id"]) else { return nil }
+            // 接口实测键名只有 floor_id / post_id / rank / text / title，精确解码。
+            guard let postID = Self.int(row, ["post_id"]) else { return nil }
             return UserCommentRecord(
                 postID: postID,
-                title: Self.string(postSources, ["title", "post_title", "subject"]) ?? "",
-                rank: Self.int(commentSources, ["rank"]) ?? 0,
-                floorID: Self.int(commentSources, ["floor_id", "floorId", "floor"]) ?? 1,
-                text: Self.string(commentSources, ["text", "content", "comment", "body", "excerpt"]) ?? ""
+                title: Self.string(row, ["title"]) ?? "",
+                rank: Self.int(row, ["rank"]) ?? 0,
+                floorID: Self.int(row, ["floor_id"]) ?? 1,
+                text: Self.string(row, ["text"]) ?? ""
             )
         }
     }
@@ -96,39 +88,18 @@ final class NodeSeekUserContentClient {
         let rows = try Self.requireRows(in: root, preferredNames: ["discussions", "postList", "list", "data"])
         Self.logFirstRowKeys("主题帖", rows)
         return rows.compactMap { row in
-            let sources = Self.postSources(in: row)
-            let authorSources = Array(sources.reversed())
-            let metricSources = Self.metricSources(in: row)
-            let latestReplySources = Self.latestReplySources(in: row)
-            guard let title = Self.string(sources, ["title", "post_title", "subject"]),
-                  let postID = Self.int(sources, ["post_id", "postId", "pid", "id"]) else { return nil }
+            // 接口实测（2026-10-23 真机日志首行键名）只回 post_id / rank / title
+            // 三个键。此前为作者、统计、板块准备的上百个候选键名与嵌套递归
+            // 收集全是死代码，metricSources 还曾因通用键名（views/comments）
+            // 误采无关子对象的同名键给出错值。统计与板块只能靠逐帖补抓详情，
+            // 这里按实测键名精确解码；接口将来若扩字段，先看 logFirstRowKeys
+            // 的日志再往这里加，不要恢复猜键。
+            guard let postID = Self.int(row, ["post_id"]),
+                  let title = Self.string(row, ["title"]) else { return nil }
             return UserDiscussionRecord(
-                rank: Self.int(sources, ["rank"]) ?? 0,
+                rank: Self.int(row, ["rank"]) ?? 0,
                 title: title,
-                postID: postID,
-                authorName: Self.string(authorSources, ["author_name", "member_name", "username", "user_name", "author", "commenter_name", "name"]),
-                authorID: Self.int(authorSources, ["author_id", "authorId", "member_id", "memberId", "uid", "user_id", "userId", "creator_id"]),
-                level: Self.int(authorSources, ["level", "member_level"]).map { min(6, max(0, $0)) },
-                joinDays: Self.int(authorSources, ["join_days", "joinDays", "register_days", "days"]),
-                avatarURL: Self.string(authorSources, ["avatar", "avatar_url", "avatar_path"]).flatMap {
-                    URL(string: $0, relativeTo: self.baseURL)?.absoluteURL
-                },
-                viewCount: Self.metricInt(metricSources, ["view_count", "viewCount", "viewNum", "viewNumber", "views", "view", "click", "nView", "n_view", "n_views", "view_num", "click_count", "post_views", "post_view_count"]),
-                replyCount: Self.metricInt(metricSources, ["reply_count", "replyCount", "replyNum", "replies", "comments", "comment_count", "commentCount", "commentNum", "nComment", "n_comment", "n_reply", "reply", "comment_num", "reply_num", "post_comments", "post_reply_count"]),
-                createdAtText: Self.string(sources, ["created_at_str", "created_at", "createdAt", "post_time", "time", "date"]),
-                lastActivityText: Self.string(latestReplySources + sources, ["last_reply_time", "lastReplyTime", "last_reply_time_str", "last_activity", "last_activity_str", "updated_at", "last_comment_time", "lastCommentTime", "created_at", "createdAt"]),
-                lastReplyAuthorName: Self.string(latestReplySources + sources, ["last_reply_author", "last_reply_username", "last_reply_name", "last_commenter_name", "last_comment_username", "last_reply_member_name", "member_name", "username", "user_name", "author", "name"]),
-                lastReplyAuthorID: Self.int(latestReplySources + sources, ["last_reply_author_id", "last_reply_user_id", "last_reply_member_id", "last_commenter_id", "last_comment_member_id", "member_id", "user_id", "userId", "uid", "id"]),
-                nodeName: Self.string(
-                    sources,
-                    [
-                        "node_name", "nodeName", "node_title", "nodeTitle",
-                        "board_name", "boardName", "board_title", "boardTitle",
-                        "category_name", "categoryName", "category_title", "categoryTitle",
-                        "forum_name", "forumName", "forum_title", "forumTitle",
-                        "category", "node", "board", "forum"
-                    ]
-                )
+                postID: postID
             )
         }
     }
@@ -229,123 +200,6 @@ final class NodeSeekUserContentClient {
         return []
     }
 
-    private static func postSources(in row: [String: Any]) -> [[String: Any]] {
-        let nestedKeys = [
-            "post", "post_data", "postData", "topic", "topic_data", "topicData",
-            "statistics", "post_statistics", "stat",
-            "node_info", "nodeInfo", "category_info", "categoryInfo",
-            "board", "board_info", "boardInfo", "forum", "forum_info", "forumInfo",
-            "user", "user_info", "userInfo", "member", "member_info", "memberInfo",
-            "author_info", "authorInfo", "creator", "poster", "publisher"
-        ]
-        var sources: [[String: Any]] = []
-
-        func appendSources(from object: [String: Any]) {
-            sources.append(object)
-            for key in nestedKeys {
-                if let nested = object[key] as? [String: Any] {
-                    appendSources(from: nested)
-                }
-            }
-        }
-
-        appendSources(from: row)
-        return sources
-    }
-
-    private static func latestReplySources(in row: [String: Any]) -> [[String: Any]] {
-        let replyKeys = [
-            "last_reply", "lastReply", "latest_reply", "latestReply",
-            "last_comment", "lastComment", "last_reply_user", "lastReplyUser",
-            "last_comment_user", "lastCommentUser"
-        ]
-        let personKeys = [
-            "user", "user_info", "userInfo", "member", "member_info", "memberInfo",
-            "author", "author_info", "authorInfo"
-        ]
-        var sources: [[String: Any]] = []
-
-        func appendSources(from object: [String: Any]) {
-            sources.append(object)
-            for key in personKeys {
-                if let nested = object[key] as? [String: Any] {
-                    appendSources(from: nested)
-                }
-            }
-        }
-
-        for object in collectNestedObjects(in: row) {
-            for key in replyKeys {
-                if let nested = object[key] as? [String: Any] {
-                    appendSources(from: nested)
-                }
-            }
-        }
-        return sources
-    }
-
-    private static func commentSources(in row: [String: Any]) -> [[String: Any]] {
-        let nestedKeys = [
-            "comment", "comment_data", "commentData", "reply", "reply_data", "replyData",
-            "content_data", "contentData"
-        ]
-        var sources: [[String: Any]] = []
-
-        func appendSources(from object: [String: Any]) {
-            sources.append(object)
-            for key in nestedKeys {
-                if let nested = object[key] as? [String: Any] {
-                    appendSources(from: nested)
-                }
-            }
-        }
-
-        appendSources(from: row)
-        return sources
-    }
-
-    /// 接口包装层偶尔会带同名的旧统计值，先读取最内层的 statistics，
-    /// 再回退到帖子和外层字段，避免用 0 覆盖真实统计。
-    private static func metricSources(in row: [String: Any]) -> [[String: Any]] {
-        let nestedKeys = [
-            "statistics", "post_statistics", "postStatistics", "stat",
-            "post", "post_data", "postData", "topic", "topic_data", "topicData"
-        ]
-        var sources: [[String: Any]] = []
-
-        func appendSources(from object: [String: Any]) {
-            for key in nestedKeys where ["statistics", "post_statistics", "postStatistics", "stat"].contains(key) {
-                if let nested = object[key] as? [String: Any] {
-                    appendSources(from: nested)
-                }
-            }
-            for key in nestedKeys where ["post", "post_data", "postData", "topic", "topic_data", "topicData"].contains(key) {
-                if let nested = object[key] as? [String: Any] {
-                    appendSources(from: nested)
-                }
-            }
-            sources.append(object)
-        }
-
-        appendSources(from: row)
-        // 这里原来还会把 collectNestedObjects 扫出的**每一个**嵌套对象都追加进来。
-        // 候选键名里有 views / comments / reply 这类通用词，于是行内任何一个
-        // 无关子对象（用户信息、图片列表、徽章数组…）只要带同名键就会被当成统计值，
-        // 这是收藏与主题帖浏览数/评论数对不上的直接来源。
-        // 宁可少显示一个数字，也不要显示一个错的。
-        return sources
-    }
-
-    private static func collectNestedObjects(in value: Any) -> [[String: Any]] {
-        if let object = value as? [String: Any] {
-            return [object] + object.values.flatMap(collectNestedObjects(in:))
-        }
-        if let objects = value as? [Any] {
-            return objects.flatMap(collectNestedObjects(in:))
-        }
-        return []
-    }
-
     private static func string(_ sources: [[String: Any]], _ keys: [String]) -> String? {
         for object in sources {
             for key in keys {
@@ -381,47 +235,6 @@ final class NodeSeekUserContentClient {
         int([object], keys)
     }
 
-    private static func metricInt(_ sources: [[String: Any]], _ keys: [String]) -> Int? {
-        var fallbackZero: Int?
-        for object in sources {
-            for key in keys {
-                guard let value = metricValue(object[key]) else { continue }
-                if value > 0 { return value }
-                fallbackZero = value
-            }
-        }
-        return fallbackZero
-    }
-
-    private static func metricValue(_ raw: Any?) -> Int? {
-        if let number = raw as? NSNumber, number.intValue >= 0 {
-            return number.intValue
-        }
-        guard let value = raw as? String else { return nil }
-        let normalized = value
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: "")
-        if let integer = Int(normalized), integer >= 0 {
-            return integer
-        }
-        let lowercased = normalized.lowercased()
-        let multiplier: Double
-        let numberText: String
-        if lowercased.hasSuffix("k") {
-            multiplier = 1_000
-            numberText = String(lowercased.dropLast())
-        } else if lowercased.hasSuffix("m") {
-            multiplier = 1_000_000
-            numberText = String(lowercased.dropLast())
-        } else if normalized.hasSuffix("万") {
-            multiplier = 10_000
-            numberText = String(normalized.dropLast())
-        } else {
-            return nil
-        }
-        guard let number = Double(numberText), number >= 0 else { return nil }
-        return Int((number * multiplier).rounded())
-    }
 }
 
 enum UserContentClientError: LocalizedError {

@@ -73,7 +73,7 @@ struct WebViewFallbackHTMLClient: HTMLClient, WebViewFallbackRetrying {
         let primaryChallenge = challengeDetector.detect(response: primaryResponse)
         log(response: primaryResponse, phase: "primary", challenge: primaryChallenge)
 
-        guard shouldFallback(challenge: primaryChallenge) else {
+        guard shouldFallback(challenge: primaryChallenge, url: url) else {
             return primaryResponse
         }
 
@@ -167,7 +167,7 @@ struct WebViewFallbackHTMLClient: HTMLClient, WebViewFallbackRetrying {
         return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
     }
 
-    private func shouldFallback(challenge: ChallengeKind?) -> Bool {
+    private func shouldFallback(challenge: ChallengeKind?, url: URL) -> Bool {
         guard let challenge else {
             return false
         }
@@ -176,7 +176,15 @@ struct WebViewFallbackHTMLClient: HTMLClient, WebViewFallbackRetrying {
         case .cloudflare, .blocked:
             return true
         case .httpError(let status, _):
-            // 4xx/5xx 是站点对这个请求本身的回应，换 WebView 重发同一个请求
+            // 板块列表要单独放行。真机实测：内版 `/categories/inside` 用 URLSession
+            // 拿 400 / 44 字节，同一个 URL 在他登录态的浏览器里是 200 / 88 KB，
+            // 差别就在客户端而不是"这个请求本身该错"。隐藏 WebView 是登录态真浏览器，
+            // 这一类值得花那十几秒换一次。
+            if status == 400, url.path.hasPrefix("/categories/") {
+                AppLog.warning(.service, "板块列表 HTTP 400，改用 WebView 重试: \(url.path)")
+                return true
+            }
+            // 其余 4xx/5xx 是站点对这个请求本身的回应，换 WebView 重发同一个请求
             // 大概率还是同样的错；而 WebView 回退要占全局请求锁（实测单次
             // 14~21 秒），拿它换一个必然失败的尝试不划算。直接如实报错。
             AppLog.warning(.service, "站点返回错误状态码 \(status)，跳过 WebView 回退: \(challenge.logDescription)")
@@ -206,5 +214,25 @@ struct WebViewFallbackHTMLClient: HTMLClient, WebViewFallbackRetrying {
             .service,
             "HTML加载结果 phase=\(phase) status=\(response.statusCode) htmlLength=\(response.html.count) finalURL=\(response.finalURL.absoluteString) challenge=\(challenge?.logDescription ?? "none")"
         )
+        // 错误页都很短（内版那次只有 44 字节），整份记下来才知道站点到底说了什么。
+        // 之前只能看到"400"，那句正文一直没进日志，导致"Wrong category"到底是
+        // 没登录还是没权限，分不出来。
+        if response.statusCode >= 400 {
+            // cf-ray 结尾是处理这次请求的 Cloudflare 边缘城市代码（例如 -HKG / -CTU）。
+            // 内版到底是"app 的会话不被放行"还是"出口 IP 被站点拒绝"，看这一个字段就能定：
+            // 和浏览器一致却仍 400 → 会话问题；不同 → 出口问题。
+            let headers = Dictionary(
+                uniqueKeysWithValues: response.headers.map { ($0.key.lowercased(), $0.value) }
+            )
+            // 正文只在短到能一眼看完时才整份记（站点应用层报错就 44 字节）；
+            // Cloudflare 那种上万字的挑战页只记长度，别把日志刷爆。
+            let bodyPart = response.html.count <= 512
+                ? "body=\(response.html)"
+                : "bodyLength=\(response.html.count)"
+            AppLog.warning(
+                .service,
+                "错误响应 status=\(response.statusCode) cf-ray=\(headers["cf-ray"] ?? "无") \(bodyPart)"
+            )
+        }
     }
 }

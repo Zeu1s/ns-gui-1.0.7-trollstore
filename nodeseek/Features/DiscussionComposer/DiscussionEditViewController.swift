@@ -3,7 +3,9 @@
 //  nodeseek
 //
 
+import PhotosUI
 import UIKit
+import UniformTypeIdentifiers
 
 private struct NodeSeekDiscussionEditSnapshot: Sendable {
     let editorURL: URL
@@ -46,7 +48,12 @@ private final class NodeSeekDiscussionEditClient {
                 source: Self.loadEditorScript,
                 arguments: [:],
                 timeoutInterval: self.timeoutInterval,
-                actionName: "读取主题编辑原文"
+                actionName: "读取主题编辑原文",
+                // 原文来自页面里服务端渲染的 __config__，而这个加载器默认会复用
+                // 上一次已完成的同一页 —— 存的是**改动之前**的正文。真机上
+                // "编辑保存后再进编辑，末尾少一段"就是这么来的：
+                // 站点那边 /post-992207-1 每次都渲染最新 markdown，复用旧页必然读到旧的。
+                forcesPageReload: true
             )
         }
         guard result["ok"] as? Bool == true else {
@@ -171,6 +178,8 @@ private final class NodeSeekDiscussionEditClient {
 final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
     private let post: PostSummary
     private let client: NodeSeekDiscussionEditClient
+    private let nodeImageAPIKeyStore: NodeImageAPIKeyStoring
+    private let nodeImageUploadClient: NodeImageUploading
     private let onSaved: () -> Void
     private let titleField = UITextField()
     private let visibilityButton = UIButton(type: .system)
@@ -180,16 +189,20 @@ final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
     private let activityIndicator = UIActivityIndicatorView(style: .medium)
     private var snapshot: NodeSeekDiscussionEditSnapshot?
     private var loadingTask: Task<Void, Never>?
+    private var imageUploadTask: Task<Void, Never>?
     private var isSaving = false
     private var selectedRank = 0
 
     init(
         post: PostSummary,
-
+        nodeImageAPIKeyStore: NodeImageAPIKeyStoring = KeychainNodeImageAPIKeyStore(),
+        nodeImageUploadClient: NodeImageUploading = NodeImageUploadClient(),
         onSaved: @escaping () -> Void
     ) {
         self.post = post
         self.client = NodeSeekDiscussionEditClient()
+        self.nodeImageAPIKeyStore = nodeImageAPIKeyStore
+        self.nodeImageUploadClient = nodeImageUploadClient
         self.onSaved = onSaved
         super.init(nibName: nil, bundle: nil)
         title = "编辑主题"
@@ -201,6 +214,7 @@ final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
 
     deinit {
         loadingTask?.cancel()
+        imageUploadTask?.cancel()
     }
 
     override func viewDidLoad() {
@@ -208,6 +222,10 @@ final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
         view.backgroundColor = .systemBackground
         configureNavigation()
         configureForm()
+        // 编辑区自带的"图片 → 从相册上传"入口，这一页原来没有接上。
+        editorTextView.onPickImage = { [weak self] in
+            self?.pickImageForDiscussion()
+        }
         updateVisibilityButtonTitle()
         titleField.text = post.title
         loadEditorContent()
@@ -435,6 +453,126 @@ final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
         }
     }
 
+    // MARK: - 图片上传（NodeImage）
+
+    /// 和私信/回帖那页一样的两选一：拍照、从相册选择。
+    /// 原来这一页只有"相册"一条路，且没有密钥时静默不响应。
+    func pickImageForDiscussion() {
+        guard snapshot != nil else {
+            statusLabel.text = "原文还没读到，稍等一下再插图。"
+            return
+        }
+        let sheet = UIAlertController(title: "插入图片", message: nil, preferredStyle: .actionSheet)
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            sheet.addAction(UIAlertAction(title: "拍照", style: .default) { [weak self] _ in
+                self?.uploadFromSource { self?.presentCameraPicker() }
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "从相册选择", style: .default) { [weak self] _ in
+            self?.uploadFromSource { self?.presentPhotoLibraryPicker() }
+        })
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(sheet, animated: true)
+    }
+
+    /// 没有共用密钥就别把用户推进一个必然失败的相册 —— 直接告诉他去哪儿填。
+    private func uploadFromSource(_ open: () -> Void) {
+        guard nodeImageAPIKeyStore.apiKey()?.isEmpty == false else {
+            presentNodeImageKeyInput()
+            return
+        }
+        open()
+    }
+
+    private func presentCameraPicker() {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = [UTType.image.identifier]
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    /// 这一页**不再单独走图床授权**：自动取 Key 那个网页在编辑主题里一直失败，
+    /// 而密钥本来就是全 App 共用的一条 Keychain 记录 —— 回帖或私信里授权过一次，
+    /// 这里就直接能用。没授权过的，指一条明确的路劲，不在这里再弹一个失败的流程。
+    private func presentNodeImageKeyInput() {
+        let alert = UIAlertController(
+            title: "这里不单独授权",
+            message: "图床密钥全应用共用一条。在回帖或私信里授权过一次，这里就能直接上传；"
+                + "还没授权的话去\u{201c}我的 → 设置 → NodeImage 图床\u{201d}填一次。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "知道了", style: .default))
+        present(alert, animated: true)
+    }
+
+    /// 上传失败时状态栏那行小字太容易漏看，而且看完也不知道下一步做什么。
+    /// 这一页的密钥只能去共用的那处改，所以按钮直接给说明，不再弹本地授权。
+    private func presentUploadFailure(_ error: Error) {
+        statusLabel.text = error.localizedDescription
+        let alert = UIAlertController(
+            title: "图片没传上去",
+            message: error.localizedDescription,
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "图床密钥说明", style: .default) { [weak self] _ in
+            self?.presentNodeImageKeyInput()
+        })
+        alert.addAction(UIAlertAction(title: "知道了", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func presentPhotoLibraryPicker() {
+        var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.filter = .images
+        configuration.selectionLimit = 1
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    private func uploadImage(data: Data, fileName: String, mimeType: String) {
+        guard let apiKey = nodeImageAPIKeyStore.apiKey(), apiKey.isEmpty == false else {
+            // 原来是 `else { return }`：按了"从相册上传"什么也不发生，
+            // 看起来像按钮坏了。没密钥就直接要密钥。
+            presentNodeImageKeyInput()
+            return
+        }
+        imageUploadTask?.cancel()
+        navigationItem.rightBarButtonItem?.isEnabled = false
+        statusLabel.text = "正在上传图片"
+        activityIndicator.startAnimating()
+        let uploader = nodeImageUploadClient
+        imageUploadTask = Task { [weak self] in
+            do {
+                let payload = await Task.detached(priority: .userInitiated) {
+                    NodeImageUploadImageCompressor.compressedPayload(
+                        data: data,
+                        fileName: fileName,
+                        mimeType: mimeType
+                    )
+                }.value
+                let result = try await uploader.uploadImage(
+                    data: payload.data,
+                    fileName: payload.fileName,
+                    mimeType: payload.mimeType,
+                    apiKey: apiKey
+                )
+                guard let self, Task.isCancelled == false else { return }
+                editorTextView.insertSubmissionText(result.markdownText, separatedByNewlines: true)
+                placeholderLabel.isHidden = true
+                statusLabel.text = ""
+            } catch {
+                guard let self, Task.isCancelled == false else { return }
+                self.presentUploadFailure(error)
+            }
+            guard let self else { return }
+            imageUploadTask = nil
+            activityIndicator.stopAnimating()
+            updateSaveButton()
+        }
+    }
+
     private func updateSaveButton() {
         guard isSaving == false else { return }
         let hasTitle = titleField.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -456,5 +594,58 @@ final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
             activityIndicator.stopAnimating()
             updateSaveButton()
         }
+    }
+}
+
+extension DiscussionEditViewController: PHPickerViewControllerDelegate {
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard let result = results.first else { return }
+        let provider = result.itemProvider
+        guard provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) else {
+            statusLabel.text = "所选文件不是图片。"
+            return
+        }
+        provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let data else {
+                    self.statusLabel.text = error?.localizedDescription ?? "无法读取图片。"
+                    return
+                }
+                let fileName = provider.suggestedName ?? "nodeseek-image.jpg"
+                // 类型问 provider 要，别拿文件名后缀猜：suggestedName 缺失时后缀默认 .jpg，
+                // 于是 HEIC 被标成 image/jpeg（上传客户端现在也会按魔数兜一道，两处都改准）。
+                let uniformType = UTType(provider.registeredTypeIdentifiers.first ?? "")
+                self.uploadImage(
+                    data: data,
+                    fileName: fileName,
+                    mimeType: uniformType?.preferredMIMEType ?? "image/jpeg"
+                )
+            }
+        }
+    }
+}
+
+extension DiscussionEditViewController: UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+    func imagePickerController(
+        _ picker: UIImagePickerController,
+        didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+    ) {
+        picker.dismiss(animated: true)
+        guard let image = info[.originalImage] as? UIImage,
+              let data = image.jpegData(compressionQuality: 0.9) else {
+            statusLabel.text = "没拿到拍下来的照片。"
+            return
+        }
+        uploadImage(
+            data: data,
+            fileName: "nodeseek-camera-\(Int(Date().timeIntervalSince1970)).jpg",
+            mimeType: "image/jpeg"
+        )
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true)
     }
 }

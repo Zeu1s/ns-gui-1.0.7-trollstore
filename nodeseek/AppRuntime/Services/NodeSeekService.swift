@@ -20,7 +20,8 @@ enum NodeSeekPostDetailLoadingError: LocalizedError, Equatable {
         case .notFound:
             return "帖子或该评论页不存在，可能已删除或页码无效。"
         case .restricted:
-            return "该帖子已私有化或需要权限，当前账号看不到内容。"
+            // 直接用站点原话，弹窗里就不再自己编一套说法。
+            return "本帖已经被用户设为私有，您没有阅读权限"
         }
     }
 }
@@ -31,14 +32,6 @@ struct NodeSeekService: Sendable {
     private let parser: any NodeSeekParser
     private let challengeDetector: ChallengeDetector
     private let currentAccountStore: CurrentAccountStore?
-
-    /// 与 `XPathRules.postDetailRestrictedNotice` 同一批标记：这条规则早就用在
-    /// HTTP 200 的受限页面上，404 页面复用它不是新猜的说法。
-    private static let restrictedPostMarkers = [
-        "需要注册用户才能查看",
-        "权限不足",
-        "restricted-post"
-    ]
 
     init(
         baseURL: URL = NodeSeekSite.baseURL,
@@ -170,16 +163,21 @@ struct NodeSeekService: Sendable {
             // 原来这里只看状态码就断言"不存在"，正文一眼都没看过。站点没有删除功能，
             // 私有化后的帖子同样返回 404，两者对用户的说法完全不同。
             logErrorBodyIfNeeded(response, phase: "详情")
-            let isRestricted = Self.restrictedPostMarkers.contains { response.html.contains($0) }
+            let isRestricted = PrivatePostRegistry.siteMarkers.contains { response.html.contains($0) }
             AppLog.warning(
                 .service,
                 "详情 404 分类: postID=\(postID), page=\(page), 判定=\(isRestricted ? "私有化或需要权限" : "正文无权限提示"), htmlLength=\(response.html.count)"
             )
+            // 判不出私有化的那批仍然记正文，它们是"站点到底还会因为什么返回 404"
+            // 唯一的答案来源。
             log404BodyText(response.html, postID: postID)
-            throw isRestricted
-                ? NodeSeekPostDetailLoadingError.restricted(postID: postID, page: page)
-                : NodeSeekPostDetailLoadingError.notFound(postID: postID, page: page)
+            if isRestricted {
+                PrivatePostRegistry.markPrivate(postID: postID)
+                throw NodeSeekPostDetailLoadingError.restricted(postID: postID, page: page)
+            }
+            throw NodeSeekPostDetailLoadingError.notFound(postID: postID, page: page)
         }
+        PrivatePostRegistry.clear(postID: postID)
 
         // 服务端状态码错误不在这里早退：详情页下面那条"解析失败 → WebView 恢复"
         // 链路对这类页面仍有可能救回来，早退会把它一起跳过。
@@ -203,17 +201,48 @@ struct NodeSeekService: Sendable {
                 throw NodeSeekParserError.postDetailNotFound
             }
 
-            AppLog.warning(.service, "详情 HTTP 页面无法解析，尝试 WebView 页面恢复，postID=\(postID), page=\(page)")
+            AppLog.warning(.service, "详情 HTTP 页面无法解析，尝试 WebView 页面恢复，postID=\(postID), page=\(page), status=\(response.statusCode), htmlLength=\(response.html.count), 正文预览=\(Self.htmlPreview(response.html))")
             let fallbackResponse = try await fallbackClient.getUsingWebViewFallback(targetURL)
             if let challenge = challengeDetector.detect(response: fallbackResponse) {
                 AppLog.warning(.service, "WebView 恢复仍命中 challenge: \(challenge.logDescription)")
                 return .challenge(challenge)
             }
             await updateCurrentAccountIfPresent(in: fallbackResponse.html)
-            detail = try parser.parsePostDetail(html: fallbackResponse.html, url: targetURL)
+            do {
+                detail = try parser.parsePostDetail(html: fallbackResponse.html, url: targetURL)
+            } catch {
+                AppLog.warning(.service, "WebView 恢复也解析不出: postID=\(postID), page=\(page), status=\(fallbackResponse.statusCode), htmlLength=\(fallbackResponse.html.count), 正文预览=\(Self.htmlPreview(fallbackResponse.html))")
+                throw error
+            }
         }
         AppLog.info(.service, "详情解析完成，postID=\(detail.id), 评论数量: \(detail.comments.count)")
+        logPostDataKeysOnce(in: response.html)
+        // 统一回写共享详情缓存：通知补全、摘要补全、前台详情都经这一条入口，
+        // 在这里写一次，三条路径随后都能互相复用，不再各抓一遍。
+        await PostDetailCache.shared.store(detail)
         return .value(detail)
+    }
+
+    private static var didLogPostDataKeys = false
+
+    /// 一次性探针（每次启动最多一条，并发下偶尔重复一条可接受）：
+    /// postData 的顶层键名决定投票数据是否随详情下发——是的话，投票状态
+    /// 就能像浏览数一样从 postData 直读，连"有投票的帖子"也能免掉
+    /// WebView 整页读取。键名定死之前不动那条链路。
+    private func logPostDataKeysOnce(in html: String) {
+        guard Self.didLogPostDataKeys == false else { return }
+        Self.didLogPostDataKeys = true
+        let keys = parser.postDataTopLevelKeys(in: html)
+        AppLog.info(.service, "postData 顶层键名探针: keys=\(keys.joined(separator: ","))")
+    }
+
+    /// 解析失败时留一段正文取证。真机日志里出现过 status=200 但 htmlLength 只有 52
+    /// 的响应 —— 光看长度分不清是限流文案、空壳还是跳登录，只能把内容记下来。
+    private static func htmlPreview(_ html: String, limit: Int = 220) -> String {
+        let collapsed = html
+            .split(whereSeparator: { $0.isNewline || $0 == " " || $0 == "\t" })
+            .joined(separator: " ")
+        return String(collapsed.prefix(limit))
     }
 
     private func postListURL(page: Int, category: PostListCategoryItem, sortMode: PostListSortMode) -> URL {
@@ -359,6 +388,22 @@ actor PostSummaryResolver {
                 fallbackReplyCount: fallbackReplyCount
             )
         }
+        // 共享详情缓存：通知补全或前台刚抓过的详情直接拼摘要，
+        // 不再为同一帖子重复走排速队列（此前三方各抓一遍的成因之一）。
+        if let cachedDetail = await PostDetailCache.shared.detail(postID: postID, page: 1) {
+            let summary = Self.makeSummary(
+                detail: cachedDetail,
+                title: title,
+                fallbackViewCount: fallbackViewCount,
+                fallbackReplyCount: fallbackReplyCount
+            )
+            store([summary])
+            return merged(
+                summary,
+                fallbackViewCount: fallbackViewCount,
+                fallbackReplyCount: fallbackReplyCount
+            )
+        }
         if let request = inFlightRequests[postID] {
             guard let loaded = await request.value else { return cachedSummaries[postID] }
             return merged(
@@ -386,7 +431,8 @@ actor PostSummaryResolver {
         }
 
         let request = Task { () -> PostSummary? in
-            await pacer.acquire()
+            // 列表是用户正在看的前台路径，用前台优先级插到通知预取之前。
+            guard await pacer.acquire(priority: .foreground) else { return nil }
             let resolved: PostSummary?
             do {
                 // 历史页会一次刷新几十条；默认构造的 NodeSeekService 直连隐藏
@@ -397,23 +443,11 @@ actor PostSummaryResolver {
                 ).loadPostDetail(postID: postID)
                 switch result {
                 case .value(let detail):
-                    resolved = PostSummary(
-                        id: detail.id,
-                        title: detail.title.isEmpty ? title : detail.title,
-                        url: NodeSeekSite.postURL(id: detail.id, page: max(1, detail.page)),
-                        authorName: detail.authorName,
-                        nodeName: detail.categoryWord ?? Self.nodeName(from: detail.metadataText),
-                        // 只有详情页确实只有一页时，comments.count 才是回复总数。
-                        // 否则它是"第一页的条数"（站点默认约 10），拿它当总数
-                        // 会把长帖压成 10 —— 收藏页数字不准的第二个成因。
-                        replyCount: detail.isLastPage
-                            ? max(fallbackReplyCount, detail.comments.count)
-                            : fallbackReplyCount,
-                        viewCount: max(fallbackViewCount, detail.viewCountFromDetail ?? 0),
-                        lastActivityText: Self.lastActivityText(from: detail),
-                        avatarURL: detail.avatarURL,
-                        authorProfileURL: detail.authorProfileURL,
-                        authorBadgeTexts: detail.authorBadgeTexts
+                    resolved = Self.makeSummary(
+                        detail: detail,
+                        title: title,
+                        fallbackViewCount: fallbackViewCount,
+                        fallbackReplyCount: fallbackReplyCount
                     )
                 case .challenge(let challenge):
                     if case .rateLimited = challenge {
@@ -439,6 +473,34 @@ actor PostSummaryResolver {
             failedRequests[postID] = Date().addingTimeInterval(Self.failedSummaryRetryInterval)
         }
         return resolved
+    }
+
+    /// 由详情拼摘要的唯一构造点：现抓的详情与共享缓存命中的详情走同一套口径，
+    /// 避免两处字段规则漂移（回复数口径的注释只留这一份）。
+    private static func makeSummary(
+        detail: PostDetail,
+        title: String,
+        fallbackViewCount: Int,
+        fallbackReplyCount: Int
+    ) -> PostSummary {
+        PostSummary(
+            id: detail.id,
+            title: detail.title.isEmpty ? title : detail.title,
+            url: NodeSeekSite.postURL(id: detail.id, page: max(1, detail.page)),
+            authorName: detail.authorName,
+            nodeName: detail.categoryWord ?? Self.nodeName(from: detail.metadataText),
+            // 只有详情页确实只有一页时，comments.count 才是回复总数。
+            // 否则它是"第一页的条数"（站点默认约 10），拿它当总数
+            // 会把长帖压成 10 —— 收藏页数字不准的第二个成因。
+            replyCount: detail.isLastPage
+                ? max(fallbackReplyCount, detail.comments.count)
+                : fallbackReplyCount,
+            viewCount: max(fallbackViewCount, detail.viewCountFromDetail ?? 0),
+            lastActivityText: Self.lastActivityText(from: detail),
+            avatarURL: detail.avatarURL,
+            authorProfileURL: detail.authorProfileURL,
+            authorBadgeTexts: detail.authorBadgeTexts
+        )
     }
 
     private static func lastActivityText(from detail: PostDetail) -> String? {

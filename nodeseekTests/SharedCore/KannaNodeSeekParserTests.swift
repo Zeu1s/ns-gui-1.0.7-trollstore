@@ -689,6 +689,28 @@ struct KannaNodeSeekParserTests {
         #expect(unlockedPost.requiredReadingLevel == nil)
     }
 
+    /// 编辑评论要把站点存的 markdown 原文带进编辑器：纯文本会把贴纸、图片、
+    /// 引用块压成一句话，保存时就把这些格式覆盖没了。
+    /// 断言值取自 fixture 内联 temp-script 的真实 postData。
+    @Test func attachesSourceMarkdownToCommentsByCommentID() throws {
+        let html = try FixtureLoader.html(named: "post-703863-1")
+        let parser = KannaNodeSeekParser(baseURL: URL(string: "https://www.nodeseek.com")!)
+
+        let detail = try parser.parsePostDetail(
+            html: html,
+            url: URL(string: "https://www.nodeseek.com/post-703863-1")!
+        )
+
+        let sticker = try #require(detail.comments.first { $0.id == "9727561" })
+        #expect(sticker.sourceMarkdown == " :xhj001: ")
+
+        let quoted = try #require(detail.comments.first { $0.id == "9727644" })
+        #expect(quoted.sourceMarkdown?.hasPrefix("> @hogue [#2](https://www.nodeseek.com/post-703863-1#2)") == true)
+
+        // 0 楼（正文）的原文带图片，不该被挂到任何评论楼层上。
+        #expect(detail.comments.contains { $0.sourceMarkdown?.hasPrefix("![image]") == true } == false)
+    }
+
     @Test func parsesPostDetailFixture() throws {
         let html = try FixtureLoader.html(named: "post-703863-1")
         let parser = KannaNodeSeekParser(baseURL: URL(string: "https://www.nodeseek.com")!)

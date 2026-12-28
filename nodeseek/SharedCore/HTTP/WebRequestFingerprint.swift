@@ -36,6 +36,7 @@ enum WebRequestFingerprint {
     }
 
     nonisolated static let referer = NodeSeekSite.referer
+    nonisolated static let origin = NodeSeekSite.baseURL.absoluteString
     nonisolated static let htmlAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
     nonisolated static let imageAccept = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
 
@@ -71,6 +72,24 @@ enum WebRequestFingerprint {
         if let referer {
             request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
         }
+    }
+
+    /// 写接口专用。浏览器对 POST 自动附带 Origin、对同源 GET 不附带，
+    /// 站点风控正是以「POST 缺 Origin」判定 high risk action 并返回 HTTP 403；
+    /// csrf-token 服务端只查有无、不校验来源，值与站内前端一致取 16 位随机串。
+    nonisolated static func applyJSONWriteHeaders(to request: inout URLRequest, referer: URL? = nil) {
+        applyJSONHeaders(to: &request, referer: referer)
+        request.setValue(origin, forHTTPHeaderField: "Origin")
+        request.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+        request.setValue(makeCSRFToken(), forHTTPHeaderField: "csrf-token")
+    }
+
+    nonisolated static func makeCSRFToken(length: Int = 16) -> String {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        var generator = SystemRandomNumberGenerator()
+        return String((0..<length).compactMap { _ in
+            alphabet.randomElement(using: &generator)
+        })
     }
 
     nonisolated static func applyImageHeaders(to request: inout URLRequest) {

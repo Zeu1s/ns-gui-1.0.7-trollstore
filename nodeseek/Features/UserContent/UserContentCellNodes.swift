@@ -114,10 +114,10 @@ class UserContentPostCardCellNode: ASCellNode {
     private let titleNode = ASTextNode()
     private let metadataNode = ASTextNode()
 
-    init(title: String, metadata: String, systemImageName: String, tintColor: UIColor) {
+    init(title: String, metadata: String, systemImageName: String, tintColor: UIColor, isPrivate: Bool = false) {
         super.init()
         automaticallyManagesSubnodes = true
-        backgroundColor = .clear
+        backgroundColor = isPrivate ? PrivatePostRowStyle.rowBackgroundColor : .clear
         selectionStyle = .default
 
         let symbolConfiguration = UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)
@@ -130,7 +130,10 @@ class UserContentPostCardCellNode: ASCellNode {
 
         titleNode.maximumNumberOfLines = 0
         titleNode.truncationMode = .byTruncatingTail
-        titleNode.attributedText = UserContentText.title(title)
+        titleNode.attributedText = PrivatePostRowStyle.decorate(
+            title: UserContentText.title(title),
+            isPrivate: isPrivate
+        )
 
         metadataNode.maximumNumberOfLines = 1
         metadataNode.truncationMode = .byTruncatingTail
@@ -182,7 +185,13 @@ final class UserDiscussionCellNode: ASCellNode {
 
         titleNode.maximumNumberOfLines = 2
         titleNode.truncationMode = .byTruncatingTail
-        titleNode.attributedText = UserContentText.title(record.title)
+        let isPrivatePost = PrivatePostRegistry.isPrivate(postID: post.id)
+        titleNode.attributedText = PrivatePostRowStyle.decorate(
+            title: UserContentText.title(record.title),
+            isPrivate: isPrivatePost
+        )
+        // 私有帖和普通帖原来长得完全一样，点进去才知道看不了。
+        backgroundColor = isPrivatePost ? PrivatePostRowStyle.rowBackgroundColor : .clear
 
         let authorName = post.authorName.isEmpty ? (record.authorName ?? "未知用户") : post.authorName
         authorNode.attributedText = Self.authorText(authorName)
@@ -329,7 +338,8 @@ final class UserCollectionCellNode: UserContentPostCardCellNode {
             title: record.title,
             metadata: "收藏的主题  ·  #\(record.rank)",
             systemImageName: "bookmark",
-            tintColor: .systemOrange
+            tintColor: .systemOrange,
+            isPrivate: PrivatePostRegistry.isPrivate(postID: "\(record.postID)")
         )
     }
 }

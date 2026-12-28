@@ -1355,6 +1355,7 @@ private final class SpyPostDetailInteractor: PostDetailInteractorInput {
     private(set) var loadedPages: [Int] = []
     private(set) var loadPostDetailCount = 0
     private(set) var submittedReplyContent: String?
+    private(set) var submittedReplyEditCommentID: String?
     private(set) var submittedVoteOptionIDs: [String] = []
     private(set) var favoriteSubmitCount = 0
     private(set) var favoriteRemoveCount = 0
@@ -1374,8 +1375,9 @@ private final class SpyPostDetailInteractor: PostDetailInteractorInput {
         loadedPages.append(page)
     }
 
-    func submitReply(content: String) {
+    func submitReply(content: String, editCommentID: String?) {
         submittedReplyContent = content
+        submittedReplyEditCommentID = editCommentID
     }
 
     func submitVote(optionIDs: [String]) {
@@ -1465,6 +1467,8 @@ private final class SpyPostDetailView: PostDetailViewProtocol {
     func hideLoadingMoreComments() { hideLoadingMoreCommentsCount += 1 }
     func hideLoading() { hideLoadingCount += 1 }
     func showError(message: String) { errorMessage = message }
+    var unavailablePost: (message: String, isPrivate: Bool)?
+    func showPostUnavailable(message: String, isPrivate: Bool) { unavailablePost = (message, isPrivate) }
     func showToast(message: String) { toastMessage = message }
     func setReplySubmitting(_ isSubmitting: Bool) { replySubmittingStates.append(isSubmitting) }
     func setFavoriteSubmitting(_ isSubmitting: Bool) {

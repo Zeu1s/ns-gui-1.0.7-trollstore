@@ -29,6 +29,54 @@ struct NodeSeekCommentSubmitterTests {
         #expect(submission.referer.absoluteString == "https://www.nodeseek.com/post-706958-1")
     }
 
+    @Test func submitsCommentEditThroughPageAutomation() async throws {
+        let automation = CapturingCommentAutomation(response: .init(ok: true, statusCode: 200, message: "修改成功", reason: "submitted"))
+        let submitter = NodeSeekCommentSubmitter(
+            automation: automation
+        )
+
+        let result = try await submitter.submitCommentEdit(
+            commentID: "9835758",
+            content: " :xhj001: 改过的内容",
+            referer: URL(string: "https://www.nodeseek.com/post-706958-1")!
+        )
+
+        let edit = try #require(automation.edits.first)
+        #expect(result.message == "修改成功")
+        #expect(edit.commentID == 9835758)
+        #expect(edit.content == " :xhj001: 改过的内容")
+        #expect(automation.submissions.isEmpty)
+    }
+
+    @Test func rejectsNonNumericCommentIDForEdit() async throws {
+        let automation = CapturingCommentAutomation(response: .init(ok: true, statusCode: 200, reason: "submitted"))
+        let submitter = NodeSeekCommentSubmitter(automation: automation)
+
+        do {
+            _ = try await submitter.submitCommentEdit(
+                commentID: "reply-editor-test-comment",
+                content: "内容",
+                referer: URL(string: "https://www.nodeseek.com/post-706958-1")!
+            )
+            Issue.record("非数字楼层 ID 应抛出")
+        } catch let error as NodeSeekCommentSubmitterError {
+            #expect(error == .invalidCommentID)
+        }
+        #expect(automation.edits.isEmpty)
+    }
+
+    @Test func commentEditScriptUsesSiteEditCommentEndpoint() {
+        let source = CommentEditAutomationScript.source
+
+        #expect(source.contains("/api/content/edit-comment"))
+        #expect(source.contains("mode: \"edit-comment\""))
+        #expect(source.contains("commentId: commentID"))
+        #expect(source.contains("csrf-token"))
+        // 绝不能落到新评论接口上——那正是"编辑变成又发一层"的成因。
+        #expect(source.contains("new-comment") == false)
+        #expect(source.contains("textarea") == false)
+    }
+
     @Test func surfacesServerMessageFromPageAutomation() async throws {
         let automation = CapturingCommentAutomation(response: .init(ok: false, statusCode: 400, message: "内容不能为空", reason: "server_error"))
         let submitter = NodeSeekCommentSubmitter(
@@ -371,6 +419,7 @@ struct NodeSeekCommentSubmitterTests {
 
 private final class CapturingCommentAutomation: CommentSubmissionAutomating {
     private(set) var submissions: [(postID: Int, content: String, referer: URL)] = []
+    private(set) var edits: [(commentID: Int, content: String, referer: URL)] = []
     private let response: CommentAutomationResponse
 
     init(response: CommentAutomationResponse) {
@@ -379,6 +428,11 @@ private final class CapturingCommentAutomation: CommentSubmissionAutomating {
 
     func submitComment(postID: Int, content: String, referer: URL) async throws -> CommentAutomationResponse {
         submissions.append((postID: postID, content: content, referer: referer))
+        return response
+    }
+
+    func submitCommentEdit(commentID: Int, content: String, referer: URL) async throws -> CommentAutomationResponse {
+        edits.append((commentID: commentID, content: content, referer: referer))
         return response
     }
 }

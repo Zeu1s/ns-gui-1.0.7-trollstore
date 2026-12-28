@@ -52,9 +52,11 @@ class PostListViewController: UIViewController {
     private var searchEntryObserver: NSObjectProtocol?
     private var notificationReadStateObserver: NSObjectProtocol?
     private var notificationUnreadCountObserver: NSObjectProtocol?
+    private var lastPaintedUnreadBadge: Int?
+    // 每个板块都是一个实例，各自都会画一次角标；没有这个编号就分不清是谁在变。
+    private let unreadBadgeInstanceID = String(UUID().uuidString.prefix(8))
     private var appForegroundObserver: NSObjectProtocol?
     private var displayScaleObserver: NSObjectProtocol?
-    private var notificationRefreshTimer: Timer?
     private var tabScrollTrailingToSafeAreaConstraint: NSLayoutConstraint?
     private var tabScrollTrailingToSearchButtonConstraint: NSLayoutConstraint?
     private var bottomNavigationLeadingConstraint: NSLayoutConstraint?
@@ -244,7 +246,6 @@ class PostListViewController: UIViewController {
     }
 
     deinit {
-        notificationRefreshTimer?.invalidate()
         if let searchEntryObserver {
             NotificationCenter.default.removeObserver(searchEntryObserver)
         }
@@ -279,13 +280,11 @@ class PostListViewController: UIViewController {
         }
         refreshAppearanceForCurrentTraits()
         applySearchEntryVisibility(animated: false)
-        startNotificationRefreshTimer()
         presenter.viewWillAppear()
     }
     
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        stopNotificationRefreshTimer()
         navigationController?.setNavigationBarHidden(false, animated: animated)
     }
 
@@ -644,18 +643,6 @@ class PostListViewController: UIViewController {
         }
     }
 
-    private func startNotificationRefreshTimer() {
-        guard notificationRefreshTimer == nil else { return }
-        notificationRefreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            self?.presenter.didEnterForeground()
-        }
-    }
-
-    private func stopNotificationRefreshTimer() {
-        notificationRefreshTimer?.invalidate()
-        notificationRefreshTimer = nil
-    }
-
     private func observeDisplayScaleSettings() {
         guard displayScaleObserver == nil else { return }
         displayScaleObserver = NotificationCenter.default.addObserver(
@@ -740,6 +727,15 @@ class PostListViewController: UIViewController {
 
     func applyNotificationUnreadBadge(unreadCount: Int) {
         let count = max(0, unreadCount)
+        // 之前的日志只记"修正了什么"，没记"最终画出去的是几"，
+        // 所以角标挂着不消失时无从判断是计数错还是没人归零。
+        if lastPaintedUnreadBadge != count {
+            AppLog.info(
+                .account,
+                "角标绘制: 实例=\(unreadBadgeInstanceID) \(lastPaintedUnreadBadge.map { "\($0)" } ?? "初始") → \(count), 通道=\(showsBottomNavigation ? "内嵌底栏" : "外层底栏")"
+            )
+            lastPaintedUnreadBadge = count
+        }
         let isVisible = count > 0
         compactTopButtonUnreadBadgeView.isHidden = !isVisible
         compactTopButton.accessibilityValue = isVisible ? "\(count) 条未读通知" : nil

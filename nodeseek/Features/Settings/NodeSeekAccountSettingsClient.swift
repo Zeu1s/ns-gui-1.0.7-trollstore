@@ -10,6 +10,19 @@ nonisolated struct NodeSeekAccountEditableProfile: Equatable, Sendable {
     let bio: String
     let signature: String
     let readme: String
+    /// getInfo 的 `detail` 里到底有没有 `readme` 这个字段。
+    /// 空值必须分两种：**站点答了"这人没写签名档"**（字段在、值为空）和
+    /// **站点根本没给**（字段缺失）。只有后者值得去跑空间页兜底抓取 ——
+    /// 前者跑也拿不到东西，却要全程握着全局页面动作锁，最坏 28 秒
+    /// （真机日志：12.4 秒 ×2 次尝试 + 中间 3 秒等待）。
+    let readmeProvided: Bool
+
+    init(bio: String, signature: String, readme: String, readmeProvided: Bool = true) {
+        self.bio = bio
+        self.signature = signature
+        self.readme = readme
+        self.readmeProvided = readmeProvided
+    }
 }
 
 protocol NodeSeekAccountSettingsManaging {
@@ -95,7 +108,8 @@ final class NodeSeekAccountSettingsClient: NodeSeekAccountSettingsManaging {
             throw NodeSeekAccountSettingsClientError.invalidResponse
         }
         AppLogMetrics.shared.record(.getInfo)
-        if detail["readme"] == nil {
+        let isReadmeProvided = detail["readme"] != nil
+        if isReadmeProvided == false {
             AppLog.warning(.account, "getInfo 响应的 detail 无 readme 字段，keys: \(detail.keys.sorted().joined(separator: ","))")
         } else {
             AppLog.info(.account, "getInfo 解析成功: uid=\(userID), readmeLength=\((detail["readme"] as? String)?.count ?? -1), keys=\(detail.keys.sorted().joined(separator: ","))")
@@ -103,7 +117,8 @@ final class NodeSeekAccountSettingsClient: NodeSeekAccountSettingsManaging {
         return NodeSeekAccountEditableProfile(
             bio: Self.string(detail["bio"]),
             signature: Self.string(detail["signature_markdown"]),
-            readme: Self.string(detail["readme"])
+            readme: Self.string(detail["readme"]),
+            readmeProvided: isReadmeProvided
         )
     }
 
@@ -159,7 +174,10 @@ final class NodeSeekAccountSettingsClient: NodeSeekAccountSettingsManaging {
                     pageURL: pageURL,
                     source: SpaceReadmeAutomationScript.source,
                     arguments: ["timeoutMs": 6_000],
-                    timeoutInterval: 12,
+                    // 脚本内部预算就是 6 秒，外层原来给 12 秒 —— 正好纵容了
+                    // 脚本"等满 6 秒再补发一次 API 请求"那个双倍等待的写法。
+                    // 现在脚本到点即返回，外层只留一点网络余量。
+                    timeoutInterval: 8,
                     actionName: "空间页 Readme",
                     requireCleanPage: false
                 )
@@ -170,6 +188,10 @@ final class NodeSeekAccountSettingsClient: NodeSeekAccountSettingsManaging {
                 guard (object["ok"] as? Bool) == true else {
                     let reason = object["reason"] as? String ?? "unknown"
                     AppLog.warning(.account, "空间页 readme 脚本未命中: reason=\(reason), attempt=\(attempt + 1)")
+                    // 超时/确实没内容，重试不会改变答案 —— 上一份日志里
+                    // attempt=1 和 attempt=2 各握锁 12.4 秒，中间还 sleep 3 秒。
+                    // 只有页面本身没准备好（挑战页、加载失败）才值得再试一次。
+                    guard reason != "timeout_empty", reason != "genuinely_empty" else { return nil }
                     guard attempt == 0 else { return nil }
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     continue

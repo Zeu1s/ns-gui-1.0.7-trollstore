@@ -232,7 +232,15 @@ final class SearchViewController: UIViewController {
     static func makeDefaultService() -> NodeSeekService {
         // 搜索页专用：站内 /search 302 到 Google 结果页，HTTP 主路径无意义，
         // 直接走 WebView 水合抓取（JS 渲染内容拿得最全、一步到位）。
-        NodeSeekService(htmlClient: HiddenWebViewHTMLClient())
+        // 用独立通道 + 独立请求锁：此前搜索与评论提交、投票、签到共用全局锁，
+        // 一次慢搜索能把其它动作堵住，反过来也一样。超时按搜索收紧到 12 秒。
+        // 不启用提前取数：第一个结果标题进 DOM 就收尾会截断流式渲染的
+        // 后续结果，抓取失败也没有回退，宁可等整页加载完保结果完整。
+        NodeSeekService(
+            htmlClient: HiddenWebViewHTMLClient.isolated(
+                timeoutInterval: 12
+            )
+        )
     }
 
     required init?(coder: NSCoder) {

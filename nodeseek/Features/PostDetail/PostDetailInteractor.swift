@@ -130,7 +130,17 @@ class PostDetailInteractor: PostDetailInteractorInput {
                         self.presenter?.didLoadPostDetail(PostDetailResponse(detail: detail))
                         if self.requestedVotePostID != detail.id {
                             self.requestedVotePostID = detail.id
-                            self.loadPostVote(postID: detail.id, pageURL: actionPageURL)
+                            if detail.hasVoteMountMarker == false {
+                                // 服务端 HTML 连挂载点都没有，不可能有投票，
+                                // 省掉一次整页 WebView 加载和动作锁占用。
+                                AppLog.info(.postDetail, "无投票挂载点，跳过投票 WebView 读取: postID=\(detail.id)")
+                            } else {
+                                // 解析器从服务端 HTML 读出的投票可能不完整
+                                //（选项 ID 合成、票数缺失、canSubmit 靠按钮文案猜），
+                                // 必须保留 WebView 渲染后 DOM 的刷新来补齐，
+                                // 否则会丢票数/已选状态甚至投票按钮。
+                                self.loadPostVote(postID: detail.id, pageURL: actionPageURL)
+                            }
                         }
                     case .loginRequired(let message):
                         self.presenter?.didRequireLogin(message: message)
@@ -177,9 +187,11 @@ class PostDetailInteractor: PostDetailInteractorInput {
             .contains { message.contains($0) }
     }
 
-    func submitReply(content: String) {
+    func submitReply(content: String, editCommentID: String? = nil) {
         let startedAt = Date()
-        AppLog.info(.postDetail, "Interactor 收到提交回复请求: contentLength=\(content.count), hasPost=\(post != nil)")
+        let targetCommentID = editCommentID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isCommentEdit = targetCommentID?.isEmpty == false
+        AppLog.info(.postDetail, "Interactor 收到提交回复请求: contentLength=\(content.count), hasPost=\(post != nil), editCommentID=\(editCommentID ?? "nil")")
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmedContent.isEmpty == false else {
             AppLog.warning(.postDetail, "Interactor 中止提交回复: 内容为空, elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
@@ -199,20 +211,36 @@ class PostDetailInteractor: PostDetailInteractorInput {
             let taskStartedAt = Date()
             AppLog.info(.postDetail, "Interactor 提交回复 Task 开始: postID=\(post.id), elapsedFromTapMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
             do {
-                AppLog.info(.postDetail, "Interactor 即将调用 commentSubmitter: postID=\(post.id), elapsedMs=\(AppLog.elapsedMilliseconds(since: taskStartedAt))")
-                let response = try await commentSubmitter.submitComment(
-                    postID: post.id,
-                    content: trimmedContent,
-                    referer: referer
-                )
+                let response: CommentSubmitResponse
+                if isCommentEdit, let commentID = targetCommentID {
+                    AppLog.info(.postDetail, "Interactor 即将调用评论编辑: commentID=\(commentID), elapsedMs=\(AppLog.elapsedMilliseconds(since: taskStartedAt))")
+                    response = try await commentSubmitter.submitCommentEdit(
+                        commentID: commentID,
+                        content: trimmedContent,
+                        referer: referer
+                    )
+                } else {
+                    AppLog.info(.postDetail, "Interactor 即将调用 commentSubmitter: postID=\(post.id), elapsedMs=\(AppLog.elapsedMilliseconds(since: taskStartedAt))")
+                    response = try await commentSubmitter.submitComment(
+                        postID: post.id,
+                        content: trimmedContent,
+                        referer: referer
+                    )
+                }
                 AppLog.info(.postDetail, "Interactor commentSubmitter 成功返回: postID=\(post.id), message=\(response.message ?? "nil"), elapsedMs=\(AppLog.elapsedMilliseconds(since: taskStartedAt))")
                 await sessionStore.recordSuccess()
-                // 刚回过的帖子，缓存里的回复数已经是旧的了 —— 元数据缓存是
-                // "抓过就算命中"，不主动失效会一直显示回帖前的数字。
-                await PostSummaryResolver.shared.invalidate(postID: post.id)
+                if isCommentEdit == false {
+                    // 刚回过的帖子，缓存里的回复数已经是旧的了 —— 元数据缓存是
+                    // "抓过就算命中"，不主动失效会一直显示回帖前的数字。
+                    // 编辑不改回帖数，没必要为此多打一次站点。
+                    await PostSummaryResolver.shared.invalidate(postID: post.id)
+                }
                 AppLog.info(.postDetail, "Interactor 已记录会话成功，准备回调 Presenter: postID=\(post.id), elapsedMs=\(AppLog.elapsedMilliseconds(since: taskStartedAt))")
                 await MainActor.run {
-                    presenter?.didSubmitReply(PostDetailSubmitReplyResponse(message: response.message))
+                    presenter?.didSubmitReply(PostDetailSubmitReplyResponse(
+                        message: response.message,
+                        isCommentEdit: isCommentEdit
+                    ))
                 }
             } catch {
                 AppLog.error(.postDetail, "Interactor 回复提交失败: postID=\(post.id), error=\(error.localizedDescription), elapsedMs=\(AppLog.elapsedMilliseconds(since: taskStartedAt))")

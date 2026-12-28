@@ -8,43 +8,29 @@
 import Foundation
 
 class PostListPresenter: PostListPresenterProtocol {
-    private enum NotificationUnreadRefresh {
-        static let throttleInterval: TimeInterval = 10
-    }
-
     // MARK: - Properties
     private weak var view: PostListViewProtocol?
     private let router: PostListRouterProtocol
     private let visitedStore: VisitedPostStoreProtocol
     private let categoryPreferenceStore: PostCategoryPreferenceStore
-    private let notificationUnreadCountInteractor: PostListNotificationUnreadCountInteractorProtocol
-    private let currentDateProvider: () -> Date
     private var categoryPreferenceObserver: NSObjectProtocol?
-    private var notificationUnreadRefreshTask: Task<Void, Never>?
-    private var lastNotificationUnreadRefreshDate: Date?
     private var currentCategory: PostListCategoryItem = .all
 
     // MARK: - Initialization
     init(
         router: PostListRouterProtocol,
         visitedStore: VisitedPostStoreProtocol = EmptyVisitedPostStore(),
-        categoryPreferenceStore: PostCategoryPreferenceStore = .shared,
-        notificationUnreadCountInteractor: PostListNotificationUnreadCountInteractorProtocol? = nil,
-        currentDateProvider: @escaping () -> Date = Date.init
+        categoryPreferenceStore: PostCategoryPreferenceStore = .shared
     ) {
         self.router = router
         self.visitedStore = visitedStore
         self.categoryPreferenceStore = categoryPreferenceStore
-        self.notificationUnreadCountInteractor = notificationUnreadCountInteractor
-            ?? PostListNotificationUnreadCountInteractor()
-        self.currentDateProvider = currentDateProvider
     }
 
     deinit {
         if let categoryPreferenceObserver {
             NotificationCenter.default.removeObserver(categoryPreferenceObserver)
         }
-        notificationUnreadRefreshTask?.cancel()
     }
 
     // MARK: - Setup
@@ -60,20 +46,20 @@ class PostListPresenter: PostListPresenterProtocol {
     }
 
     func viewWillAppear() {
-        refreshNotificationUnreadBadge()
+        renderCachedNotificationBadge()
+        NodeSeekNotificationPrefetcher.shared.refreshNow()
     }
 
     func didEnterForeground() {
-        refreshNotificationUnreadBadge(force: true)
+        renderCachedNotificationBadge()
+        NodeSeekNotificationPrefetcher.shared.refreshNow()
     }
 
     func didReceiveNotificationReadStateChange() {
-        refreshNotificationUnreadBadge(force: true)
+        renderCachedNotificationBadge()
     }
 
     func didReceiveNotificationUnreadCountUpdate(_ unreadCount: NodeSeekNotificationUnreadCount) {
-        notificationUnreadRefreshTask?.cancel()
-        lastNotificationUnreadRefreshDate = currentDateProvider()
         let ownerID = CurrentAccountStore.shared.syncCachedUserID()
         // 事件发布方可能未做本地已读修正（如预取器消息落地前），此处统一兜底。
         let badgeCount = NodeSeekNotificationMemoryCache.shared.badgeReadyUnreadCount(
@@ -234,38 +220,20 @@ private extension PostListPresenter {
         }
     }
 
-    func refreshNotificationUnreadBadge(force: Bool = false) {
-        if force == false, shouldThrottleNotificationUnreadRefresh() {
-            return
-        }
-        lastNotificationUnreadRefreshDate = currentDateProvider()
-        notificationUnreadRefreshTask?.cancel()
-        notificationUnreadRefreshTask = Task { [weak self, notificationUnreadCountInteractor] in
-            do {
-                let unreadCount = try await notificationUnreadCountInteractor.loadUnreadCount()
-                guard Task.isCancelled == false else { return }
-                let ownerID = await CurrentAccountStore.shared.snapshot()?.account.nodeSeekUID
-                await MainActor.run { [weak self] in
-                    // 服务器计数可能滞后于本地已读状态（已读是异步 WebView 提交），先修正再上角标。
-                    let badgeCount = NodeSeekNotificationMemoryCache.shared.badgeReadyUnreadCount(
-                        unreadCount,
-                        ownerID: ownerID
-                    )
-                    NodeSeekNotificationUnreadCountEvent.post(badgeCount)
-                    self?.view?.renderNotificationUnreadBadge(unreadCount: badgeCount)
-                }
-            } catch {
-                guard Task.isCancelled == false else { return }
-                await MainActor.run { [weak self] in
-                    self?.view?.renderNotificationUnreadBadge(unreadCount: .zero)
-                }
-                AppLog.debug(.account, "首页通知未读数加载失败: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    func shouldThrottleNotificationUnreadRefresh() -> Bool {
-        guard let lastNotificationUnreadRefreshDate else { return false }
-        return currentDateProvider().timeIntervalSince(lastNotificationUnreadRefreshDate) < NotificationUnreadRefresh.throttleInterval
+    /// 角标的取数出口只有一个：`NodeSeekNotificationPrefetcher`。
+    ///
+    /// 以前每个板块一个 presenter，各自发 `unread-count` 请求，10 秒节流是按实例算的
+    /// 挡不住多实例 —— 真机日志 6 分钟里打了 20 次计数 + 35 次列表，站点已经回过 503。
+    /// 现在切页/回前台只把缓存里已有的数字画出来，要刷新就请预取器按它自己的去重窗口
+    /// 做一次（5 秒内重复调用直接合并）。
+    func renderCachedNotificationBadge() {
+        let ownerID = CurrentAccountStore.shared.syncCachedUserID()
+        let cachedCount = NodeSeekNotificationMemoryCache.shared.snapshot(for: ownerID)?.unreadCount ?? .zero
+        view?.renderNotificationUnreadBadge(
+            unreadCount: NodeSeekNotificationMemoryCache.shared.badgeReadyUnreadCount(
+                cachedCount,
+                ownerID: ownerID
+            )
+        )
     }
 }

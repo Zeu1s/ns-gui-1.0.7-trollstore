@@ -156,22 +156,32 @@ struct HiddenWebViewHTMLClient: HTMLClient {
     private let timeoutInterval: TimeInterval
     private let requestLock: HiddenWebViewRequestLock
     private let channel: HiddenWebViewChannel
+    /// 提前取数探针（JS 表达式，返回 true 表示目标内容已在 DOM 里）。
+    /// 只有搜索结果页这类"内容先到、子资源后到"的页面才设置；
+    /// nil 时 loader 的行为与从前完全一致。
+    private let earlyExitScript: String?
 
     init(
         timeoutInterval: TimeInterval = 20,
         requestLock: HiddenWebViewRequestLock = .shared,
-        channel: HiddenWebViewChannel = .shared
+        channel: HiddenWebViewChannel = .shared,
+        earlyExitScript: String? = nil
     ) {
         self.timeoutInterval = timeoutInterval
         self.requestLock = requestLock
         self.channel = channel
+        self.earlyExitScript = earlyExitScript
     }
 
-    static func isolated(timeoutInterval: TimeInterval = 20) -> HiddenWebViewHTMLClient {
+    static func isolated(
+        timeoutInterval: TimeInterval = 20,
+        earlyExitScript: String? = nil
+    ) -> HiddenWebViewHTMLClient {
         HiddenWebViewHTMLClient(
             timeoutInterval: timeoutInterval,
             requestLock: HiddenWebViewRequestLock(),
-            channel: .isolated(UUID())
+            channel: .isolated(UUID()),
+            earlyExitScript: earlyExitScript
         )
     }
 
@@ -213,7 +223,11 @@ struct HiddenWebViewHTMLClient: HTMLClient {
             let loader = await MainActor.run {
                 HiddenWebViewLoader.loader(for: channel)
             }
-            let response = try await loader.load(request: request, timeoutInterval: timeoutInterval)
+            let response = try await loader.load(
+                request: request,
+                timeoutInterval: timeoutInterval,
+                earlyExitScript: earlyExitScript
+            )
             await releaseRequestResources()
             return response
         } catch {
@@ -419,6 +433,10 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<HTMLResponse, Error>?
     private var timeoutTask: Task<Void, Never>?
     private var htmlPollingTask: Task<Void, Never>?
+    private var earlyExitTask: Task<Void, Never>?
+    /// 提前取数探针只能在本轮导航 commit 之后才可信：commit 之前
+    /// evaluateJavaScript 读到的是上一页的 DOM，会把旧结果当新结果抓走。
+    private var navigationCommittedForCurrentLoad = false
     private var statusCode = 200
     private var headers: [String: String] = [:]
     private var initialURL: URL?
@@ -448,6 +466,7 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
     deinit {
         timeoutTask?.cancel()
         htmlPollingTask?.cancel()
+        earlyExitTask?.cancel()
     }
 
     /// SPA 页（/fans、/space）缺少可用内容标记，常规挑战轮询会空转
@@ -457,7 +476,8 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
     func load(
         request: URLRequest,
         timeoutInterval: TimeInterval,
-        skipsChallengePolling: Bool = false
+        skipsChallengePolling: Bool = false,
+        earlyExitScript: String? = nil
     ) async throws -> HTMLResponse {
         self.timeoutInterval = timeoutInterval
         skipsChallengePollingForCurrentLoad = skipsChallengePolling
@@ -466,12 +486,22 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         updateDebugOverlayIfNeeded()
         AppLog.info(.webView, "开始加载页面: \(request.url?.absoluteString ?? "nil"), timeout: \(Int(self.timeoutInterval))s")
         await cookieSession.prepareHTTPLoad()
-        await cookieSession.prepareWebViewLoad()
+        // 板块页不把自己的 cookie 反推给 WebView。登录本来就是在 WebView 里做的，
+        // 它那份会话是服务端亲发的；用 URLSession 里的副本去覆盖，一旦副本更旧，
+        // 回退就必然复现同一个错误 —— 内版 400 "Wrong category" 排查到这一步，
+        // 需要一次"用 WebView 自己的会话"的干净尝试才能分清是 cookie 还是网络出口。
+        let isCategoryPageLoad = request.url?.path.hasPrefix("/categories/") == true
+        if isCategoryPageLoad == false {
+            await cookieSession.prepareWebViewLoad()
+        }
         let cookieNames = HTTPCookieStorage.shared
             .cookies(for: request.url ?? NodeSeekSite.baseURL)?
             .map(\.name)
             .sorted() ?? []
-        AppLog.info(.webView, "已同步 Cookie 到 WebView，cookieCount=\(cookieNames.count)")
+        AppLog.info(
+            .webView,
+            "已同步 Cookie 到 WebView，cookieCount=\(cookieNames.count)\(isCategoryPageLoad ? "（板块页：跳过注入，用 WebView 自身会话）" : "")"
+        )
         AppLog.debug(.account, "webview: cookies count=\(cookieNames.count) names=\(cookieNames.joined(separator: ","))")
 
         return try await withCheckedThrowingContinuation { continuation in
@@ -481,6 +511,45 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
             if navigation == nil {
                 AppLog.error(.webView, "webView.load 返回 nil，导航未开始")
                 resolve(.failure(HiddenWebViewHTMLClientError.noNavigationStarted))
+            } else if let earlyExitScript {
+                startEarlyExitProbe(script: earlyExitScript)
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        navigationCommittedForCurrentLoad = true
+    }
+
+    /// 提前取数：目标内容在 DOM 里出现就停载收尾，不再等 didFinish
+    /// 把全部子资源加载完（搜索结果页实测 didFinish 比结果就绪晚 1~2 秒）。
+    /// 探不到就一直等到原有流程收尾，行为与未启用时一致。
+    private func startEarlyExitProbe(script: String) {
+        earlyExitTask?.cancel()
+        earlyExitTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled, self.completed == false, self.continuation != nil {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled,
+                      self.completed == false,
+                      self.navigationCommittedForCurrentLoad else { continue }
+                let ready = (try? await self.webView.evaluateJavaScript(script)) as? Bool ?? false
+                guard ready else { continue }
+                AppLog.info(.webView, "提前取数探针命中，停止等待整页加载")
+                self.webView.stopLoading()
+                do {
+                    let html = try await self.readOuterHTML()
+                    await self.cookieSession.captureWebViewSession()
+                    self.resolve(.success(HTMLResponse(
+                        statusCode: self.statusCode,
+                        headers: self.headers,
+                        finalURL: self.webView.url ?? self.initialURL ?? URL(string: "about:blank")!,
+                        html: html
+                    )))
+                } catch {
+                    self.resolve(.failure(error))
+                }
+                return
             }
         }
     }
@@ -509,6 +578,39 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         AppLog.info(.webView, "HiddenWebViewLoader 评论提交脚本完成: ok=\(result.ok), status=\(result.statusCode.map(String.init) ?? "nil"), reason=\(result.reason), diagnosticsCount=\(result.diagnostics.count), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
         await cookieSession.captureWebViewSession()
         AppLog.info(.webView, "HiddenWebViewLoader 评论提交后 Cookie 捕获完成: elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+        return result
+    }
+
+    func submitCommentEdit(
+        pageURL: URL,
+        commentID: Int,
+        content: String,
+        timeoutInterval: TimeInterval
+    ) async throws -> CommentAutomationResponse {
+        let startedAt = Date()
+        AppLog.info(.webView, "HiddenWebViewLoader 评论编辑开始: url=\(pageURL.absoluteString), commentID=\(commentID), contentLength=\(content.count), timeout=\(Int(timeoutInterval))s")
+        let response = try await loadAutomationPageIfNeeded(
+            pageURL: pageURL,
+            timeoutInterval: timeoutInterval,
+            actionName: "评论编辑"
+        )
+        if let challenge = ChallengeDetector().detect(response: response) {
+            AppLog.warning(.webView, "HiddenWebViewLoader 评论编辑遇到挑战页: kind=\(challenge), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+            return CommentAutomationResponse(
+                ok: false,
+                statusCode: response.statusCode,
+                message: Self.message(for: challenge),
+                reason: "challenge"
+            )
+        }
+
+        let result = try await evaluateCommentEditScript(
+            commentID: commentID,
+            content: content,
+            timeoutInterval: timeoutInterval
+        )
+        AppLog.info(.webView, "HiddenWebViewLoader 评论编辑脚本完成: commentID=\(commentID), ok=\(result.ok), status=\(result.statusCode.map(String.init) ?? "nil"), reason=\(result.reason), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+        await cookieSession.captureWebViewSession()
         return result
     }
 
@@ -732,13 +834,15 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         arguments: [String: Any],
         timeoutInterval: TimeInterval,
         actionName: String,
-        requireCleanPage: Bool = true
+        requireCleanPage: Bool = true,
+        forcesPageReload: Bool = false
     ) async throws -> [String: Any] {
         let response = try await loadAutomationPageIfNeeded(
             pageURL: pageURL,
             timeoutInterval: timeoutInterval,
             actionName: actionName,
-            skipsChallengePolling: requireCleanPage == false
+            skipsChallengePolling: requireCleanPage == false,
+            forcesPageReload: forcesPageReload
         )
         // requireCleanPage=false 用于 SPA 页面（/fans、/space 等）：这类页面
         // 缺少帖子列表标记，会被 ChallengeDetector 误判成 Cloudflare 挑战页，
@@ -783,9 +887,14 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
     private func loadAutomationPage(
         pageURL: URL,
         timeoutInterval: TimeInterval,
-        skipsChallengePolling: Bool = false
+        skipsChallengePolling: Bool = false,
+        forcesPageReload: Bool = false
     ) async throws -> HTMLResponse {
-        let request = makeAutomationPageRequest(pageURL: pageURL, timeoutInterval: timeoutInterval)
+        let request = makeAutomationPageRequest(
+            pageURL: pageURL,
+            timeoutInterval: timeoutInterval,
+            forcesPageReload: forcesPageReload
+        )
         AppLog.info(.webView, "自动化页面请求已创建: method=\(request.httpMethod ?? "nil"), url=\(pageURL.absoluteString), cachePolicy=\(request.cachePolicy.rawValue), timeout=\(Int(timeoutInterval))s")
         return try await load(
             request: request,
@@ -798,16 +907,21 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         pageURL: URL,
         timeoutInterval: TimeInterval,
         actionName: String,
-        skipsChallengePolling: Bool = false
+        skipsChallengePolling: Bool = false,
+        forcesPageReload: Bool = false
     ) async throws -> HTMLResponse {
-        if let cachedResponse = reusableAutomationPageResponse(for: pageURL, actionName: actionName) {
+        if forcesPageReload {
+            lastCompletedResponse = nil
+            AppLog.info(.webView, "动作页按要求强制重新加载: action=\(actionName), url=\(pageURL.absoluteString)")
+        } else if let cachedResponse = reusableAutomationPageResponse(for: pageURL, actionName: actionName) {
             return cachedResponse
         }
         AppLog.info(.webView, "动作页缓存未命中，重新加载: action=\(actionName), url=\(pageURL.absoluteString)")
         return try await loadAutomationPage(
             pageURL: pageURL,
             timeoutInterval: timeoutInterval,
-            skipsChallengePolling: skipsChallengePolling
+            skipsChallengePolling: skipsChallengePolling,
+            forcesPageReload: forcesPageReload
         )
     }
 
@@ -832,11 +946,21 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         return response
     }
 
-    private func makeAutomationPageRequest(pageURL: URL, timeoutInterval: TimeInterval) -> URLRequest {
+    private func makeAutomationPageRequest(
+        pageURL: URL,
+        timeoutInterval: TimeInterval,
+        forcesPageReload: Bool = false
+    ) -> URLRequest {
         var request = URLRequest(url: pageURL)
         request.httpMethod = "GET"
         request.timeoutInterval = timeoutInterval
-        request.cachePolicy = WebViewCachePolicy.getRequestPolicy
+        // 默认是"带回源校验的缓存"。站点的帖子页**不带任何校验头**
+        // （实测响应里没有 ETag / Last-Modified / Cache-Control），
+        // 没得校验就只能要么用旧的、要么重取 —— 要读"当前正文"的场景（编辑原文）
+        // 必须明确忽略本地缓存，否则刚改完再看一遍还是改之前的。
+        request.cachePolicy = forcesPageReload
+            ? .reloadIgnoringLocalCacheData
+            : WebViewCachePolicy.getRequestPolicy
         WebRequestFingerprint.applyHTMLHeaders(to: &request)
         return request
     }
@@ -862,44 +986,75 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
 
             while !Task.isCancelled {
                 do {
-                    let html = try await self.readOuterHTML()
-                    // Kanna/正则解析 200KB+ 页面在主线程会卡出秒级停顿，
-                    // 挪到后台线程执行，主线程只负责读 HTML 与续行/收尾。
-                    let htmlForParse = html
-                    let parseResult = await Task.detached(priority: .userInitiated) { () -> (Bool, Bool) in
-                        let usable = ChallengeDetector.containsUsableNodeSeekHTML(htmlForParse)
-                        let challenge = ChallengeDetector.containsCloudflareChallengeHTML(htmlForParse)
-                        return (usable, challenge)
-                    }.value
-                    let hasUsableContent = parseResult.0
-                    let isChallengePage = parseResult.1
-                    let shouldResolve = !isChallengePage
-                        || self.challengePollCount >= self.maxChallengePollCount
-                        || self.skipsChallengePollingForCurrentLoad
-
-                    if hasUsableContent || shouldResolve {
-                        AppLog.info(.webView, "结束轮询，challenge 状态: \(isChallengePage), usableContent: \(hasUsableContent), pollCount: \(self.challengePollCount)")
-                        await self.cookieSession.captureWebViewSession()
-                        AppLog.info(.webView, "已同步 WebView Cookie 到 URLSession")
-                        self.resolve(.success(HTMLResponse(
-                            statusCode: self.statusCode,
-                            headers: self.headers,
-                            finalURL: self.webView.url ?? self.initialURL ?? URL(string: "about:blank")!,
-                            html: html
-                        )))
-                        return
+                    // 每一轮只问一个词，不再把整页 outerHTML（实测 200KB+）搬过进程边界。
+                    // 之前最坏情况要搬 10 次、每次隔 1.2 秒，整段白等最多 12 秒。
+                    let readiness = await self.readPageReadiness()
+                    let outOfAttempts = self.challengePollCount >= self.maxChallengePollCount
+                    if readiness == "challenge", !outOfAttempts, self.skipsChallengePollingForCurrentLoad == false {
+                        self.challengePollCount += 1
+                        AppLog.warning(
+                            .webView,
+                            "仍在 challenge 页面，继续轮询: \(self.challengePollCount)/\(self.maxChallengePollCount)"
+                        )
+                        try? await Task.sleep(nanoseconds: self.challengePollIntervalNanoseconds)
+                        continue
                     }
 
-                    self.challengePollCount += 1
-                    AppLog.warning(.webView, "仍在 challenge 页面，usableContent=\(hasUsableContent)，继续轮询: \(self.challengePollCount)/\(self.maxChallengePollCount)")
-                    try? await Task.sleep(nanoseconds: self.challengePollIntervalNanoseconds)
+                    // 非挑战页一律直接收尾 —— 和旧逻辑同一条判定：
+                    // 只要不是挑战标记，就认为这一页已经可以用了。
+                    AppLog.info(.webView, "结束轮询，页面状态: \(readiness), pollCount: \(self.challengePollCount)")
+                    let html = try await self.readOuterHTML()
+                    await self.cookieSession.captureWebViewSession()
+                    AppLog.info(.webView, "已同步 WebView Cookie 到 URLSession")
+                    self.resolve(.success(HTMLResponse(
+                        statusCode: self.statusCode,
+                        headers: self.headers,
+                        finalURL: self.webView.url ?? self.initialURL ?? URL(string: "about:blank")!,
+                        html: html
+                    )))
+                    return
                 } catch {
-                    AppLog.error(.webView, "轮询 outerHTML 失败: \(error.localizedDescription)")
+                    AppLog.error(.webView, "轮询页面内容失败: \(error.localizedDescription)")
                     self.resolve(.failure(error))
                     return
                 }
             }
         }
+    }
+
+    /// 判定标记与 `ChallengeDetector.containsUsableNodeSeekHTML` /
+    /// `HTMLPayloadInspector.containsCloudflareChallenge` 一一对应，改一处要记得改另一处。
+    private static let pageReadinessScript = """
+    (() => {
+      if (document.getElementById('nsk-body')) { return 'usable'; }
+      const head = document.head ? document.head.innerHTML : '';
+      const title = document.title || '';
+      const challenged = title.toLowerCase().indexOf('just a moment') >= 0
+        || head.indexOf('window._cf_chl_opt') >= 0
+        || head.indexOf('cf_chl') >= 0
+        || (typeof window._cf_chl_opt !== 'undefined')
+        || (head + title).toLowerCase().indexOf('enable javascript and cookies to continue') >= 0;
+      const hasContent = !!document.querySelector('.post-list, .nsk-post, .post-content, .comments');
+      const hasStructure = document.documentElement.hasAttribute('data-server-rendered')
+        || !!document.querySelector('[data-server-rendered]')
+        || location.host.indexOf('nodeseek') >= 0
+        || !!document.querySelector('[class*="nsk-"]');
+      if (hasContent && hasStructure && !challenged) { return 'usable'; }
+      return challenged ? 'challenge' : 'pending';
+    })()
+    """
+
+    /// 探测失败按 `pending` 处理：下一句就是"取一次整页 HTML 并收尾"，
+    /// 真取不到才走原来的失败路径，不会因为一次 JS 报错把整次加载判死。
+    private func readPageReadiness() async -> String {
+        do {
+            if let value = try await webView.evaluateJavaScript(Self.pageReadinessScript) as? String {
+                return value
+            }
+        } catch {
+            AppLog.warning(.webView, "页面状态探测失败，按待判定处理: \(error.localizedDescription)")
+        }
+        return "pending"
     }
 
     func webView(
@@ -958,8 +1113,10 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         completed = true
         timeoutTask?.cancel()
         htmlPollingTask?.cancel()
+        earlyExitTask?.cancel()
         timeoutTask = nil
         htmlPollingTask = nil
+        earlyExitTask = nil
         self.continuation = nil
 
         switch result {
@@ -1042,6 +1199,58 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
             reason: reason,
             body: body,
             diagnostics: diagnostics
+        )
+    }
+
+    private func evaluateCommentEditScript(
+        commentID: Int,
+        content: String,
+        timeoutInterval: TimeInterval
+    ) async throws -> CommentAutomationResponse {
+        let startedAt = Date()
+        let timeoutMilliseconds = max(5_000, Int(timeoutInterval * 1_000))
+        let result: Any?
+        do {
+            AppLog.info(.webView, "评论编辑脚本 callAsyncJavaScript 开始: commentID=\(commentID), contentLength=\(content.count), timeoutMs=\(timeoutMilliseconds)")
+            result = try await webView.callAsyncJavaScript(
+                CommentEditAutomationScript.source,
+                arguments: [
+                    "commentID": commentID,
+                    "content": content,
+                    "csrfToken": WebRequestFingerprint.makeCSRFToken(),
+                    "timeoutMs": timeoutMilliseconds
+                ],
+                in: nil,
+                contentWorld: .page
+            )
+            AppLog.info(.webView, "评论编辑脚本 callAsyncJavaScript 返回: commentID=\(commentID), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+        } catch {
+            let nsError = error as NSError
+            AppLog.error(.webView, "评论编辑脚本执行异常: commentID=\(commentID), domain=\(nsError.domain), code=\(nsError.code), message=\(nsError.localizedDescription)")
+            return CommentAutomationResponse(
+                ok: false,
+                message: error.localizedDescription,
+                reason: "javascript_exception"
+            )
+        }
+
+        guard let object = result as? [String: Any] else {
+            AppLog.error(.webView, "评论编辑脚本返回格式异常: commentID=\(commentID), type=\(String(describing: result))")
+            return CommentAutomationResponse(ok: false, message: nil, reason: "invalid_script_result")
+        }
+
+        let ok = object["ok"] as? Bool ?? false
+        let statusCode = (object["statusCode"] as? NSNumber)?.intValue ?? object["statusCode"] as? Int
+        let message = object["message"] as? String
+        let reason = object["reason"] as? String ?? "unknown"
+        let body = object["body"] as? String
+        AppLog.info(.webView, "评论编辑脚本结果: commentID=\(commentID), ok=\(ok), status=\(statusCode.map(String.init) ?? "nil"), reason=\(reason), message=\(message ?? "nil"), bodyLength=\(body?.count ?? 0), elapsedMs=\(AppLog.elapsedMilliseconds(since: startedAt))")
+        return CommentAutomationResponse(
+            ok: ok,
+            statusCode: statusCode,
+            message: message,
+            reason: reason,
+            body: body
         )
     }
 
@@ -1275,16 +1484,15 @@ final class HiddenWebViewLoader: NSObject, WKNavigationDelegate {
         }
     }
 
-    fileprivate static func isChallengePage(html: String) -> Bool {
-        ChallengeDetector.containsCloudflareChallengeHTML(html)
-    }
-
     private func resetForNextRequest() {
         webView.stopLoading()
         timeoutTask?.cancel()
         htmlPollingTask?.cancel()
+        earlyExitTask?.cancel()
         timeoutTask = nil
         htmlPollingTask = nil
+        earlyExitTask = nil
+        navigationCommittedForCurrentLoad = false
         continuation = nil
         initialURL = nil
         lastCompletedResponse = nil

@@ -18,6 +18,13 @@ struct PostDetailResponse {
 
 struct PostDetailSubmitReplyResponse: Equatable {
     let message: String?
+    /// 编辑自己楼层时为 true：提示文案要与「发表评论」区分开。
+    let isCommentEdit: Bool
+
+    init(message: String?, isCommentEdit: Bool = false) {
+        self.message = message
+        self.isCommentEdit = isCommentEdit
+    }
 }
 
 struct PostDetailHeaderContent: Equatable {

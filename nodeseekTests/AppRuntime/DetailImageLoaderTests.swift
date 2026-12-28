@@ -207,6 +207,30 @@ struct DetailImageLoaderTests {
         #expect(normalized?.contains("<rect x=\"92.4px\" y=\"532px\" width=\"50.4px\" height=\"14px\"") == false)
     }
 
+    /// 报告图"右边不完整 / 白底"两处修正的回归用例。
+    ///
+    /// 画布宽度是生成器按列数写死的（`width="10ch"`），正文行可能超出去；
+    /// 浏览器让它溢出显示，SVGKit 是直接裁掉 —— 右边就少了。这里只放大不缩小。
+    /// 铺满画布的那块黑色底用 `width="100%"`，而这类 SVG 没有 viewBox；
+    /// 换成显式尺寸后就不再依赖 SVGKit 对百分比的支持 —— 对应"报告图白底"。
+    @Test func widensReportCanvasToLongestLineAndResolvesFullSizeRect() {
+        let svg = Data("""
+        <svg width="10ch" height="4em" xmlns="http://www.w3.org/2000/svg">
+            <style>* { font-size: 10px; }</style>
+            <rect width="100%" height="100%" x="0" y="0" style="fill: #000000"/>
+            <text x="0ch" y="1em"><tspan>ABCDEFGHIJKLMNOPQRST</tspan></text>
+        </svg>
+        """.utf8)
+        let normalized = String(data: SVGImageNormalizer.normalizedData(from: svg), encoding: .utf8) ?? ""
+
+        // 最长一行 20 个字符 > 声明的 10 列 → 画布放大到 21 列；
+        // 1ch = 10px × 0.6 = 6px → 21 × 6 = 126px，根画布和背景矩形都拿到显式宽度。
+        #expect(normalized.contains("width=\"126px\"") == true)
+        // 4em × 10px = 40px
+        #expect(normalized.contains("height=\"40px\"") == true)
+        #expect(normalized.contains("100%") == false)
+    }
+
     @Test func convertsSVGReportToPNGBeforePhotoLibrarySave() throws {
         let sourceData = Self.makeCheckPlaceReportSVGData()
         let payload = DetailOriginalFilePayload(

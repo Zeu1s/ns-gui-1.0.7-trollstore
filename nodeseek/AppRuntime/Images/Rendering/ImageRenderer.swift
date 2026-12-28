@@ -79,19 +79,11 @@ enum ImageRenderer {
     }
 
     private static func renderSVGImage(data: Data, maxPixelSize: Int? = nil) -> UIImage? {
-        guard let size = SVGImageRenderer.imageSize(
+        SVGImageRenderer.sizedImage(
             from: data,
             fallbackSize: Limits.svgFallbackSize,
-            maxPixelSide: Limits.maxSVGPixelSide
-        ) else { return nil }
-        return SVGImageRenderer.image(from: data, size: normalizedSize(size, maxPixelSize: maxPixelSize))
-    }
-
-    private static func normalizedSize(_ size: CGSize, maxPixelSize: Int?) -> CGSize {
-        guard let maxPixelSize, maxPixelSize > 0 else { return size }
-        let maxSide = max(size.width, size.height)
-        guard maxSide > CGFloat(maxPixelSize) else { return size }
-        let scale = CGFloat(maxPixelSize) / maxSide
-        return CGSize(width: size.width * scale, height: size.height * scale)
+            maxPixelSide: Limits.maxSVGPixelSide,
+            maxPixelSize: maxPixelSize
+        )
     }
 }

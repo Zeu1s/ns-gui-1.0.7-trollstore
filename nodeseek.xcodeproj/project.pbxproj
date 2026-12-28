@@ -558,8 +558,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/SVGKit/SVGKit.git";
 			requirement = {
-				branch = 3.x;
-				kind = branch;
+				kind = revision;
+				revision = f835442588b60654f977bf5b47ebd9314824dae8;
 			};
 		};
 		7A1000222FA0000000000001 /* XCRemoteSwiftPackageReference "PLCrashReporter" */ = {

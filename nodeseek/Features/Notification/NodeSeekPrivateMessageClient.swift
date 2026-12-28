@@ -160,7 +160,11 @@ final class NodeSeekPrivateMessageClient: NodeSeekPrivateMessageLoading {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.httpBody = body
-        WebRequestFingerprint.applyJSONHeaders(to: &request, referer: referer)
+        if method.uppercased() == "GET" {
+            WebRequestFingerprint.applyJSONHeaders(to: &request, referer: referer)
+        } else {
+            WebRequestFingerprint.applyJSONWriteHeaders(to: &request, referer: referer)
+        }
         return request
     }
 

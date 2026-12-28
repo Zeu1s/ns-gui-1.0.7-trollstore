@@ -81,14 +81,23 @@ final class NodeSeekDiscussionClient: NodeSeekDiscussionSubmitting {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = payload
-        WebRequestFingerprint.applyJSONHeaders(to: &request, referer: NodeSeekSite.newDiscussionURL)
-        request.setValue(Self.makeCSRFToken(length: 16), forHTTPHeaderField: "csrf-token")
+        WebRequestFingerprint.applyJSONWriteHeaders(to: &request, referer: NodeSeekSite.newDiscussionURL)
 
         await cookiePreparer()
+        let attachedCookies = HTTPCookieStorage.shared.cookies(for: url)?.map(\.name) ?? []
+        AppLog.info(
+            .service,
+            "发帖请求开始: url=\(url.path), titleLength=\(draft.title.count), contentLength=\(draft.content.count), category=\(draft.category), rank=\(draft.rank), csrfTokenLength=\(request.value(forHTTPHeaderField: "csrf-token")?.count ?? -1), 已附带cookie=\(attachedCookies.joined(separator: ","))"
+        )
         let (data, response) = try await session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NodeSeekDiscussionClientError.unsuccessfulResponse(nil)
         }
+        let bodyText = String(data: data, encoding: .utf8) ?? ""
+        AppLog.info(
+            .service,
+            "发帖响应: status=\(httpResponse.statusCode), bytes=\(data.count), 判定=\(Self.diagnoseBody(bodyText)), body=\(Self.visibleTextPreview(bodyText))"
+        )
         guard (200..<300).contains(httpResponse.statusCode) else {
             throw NodeSeekDiscussionClientError.httpStatus(httpResponse.statusCode)
         }
@@ -103,12 +112,35 @@ final class NodeSeekDiscussionClient: NodeSeekDiscussionSubmitting {
         return NodeSeekDiscussionSubmission(redirect: result.redirect, redirectHash: result.redirectHash)
     }
 
-    private static func makeCSRFToken(length: Int) -> String {
-        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
-        var generator = SystemRandomNumberGenerator()
-        return String((0..<length).compactMap { _ in
-            alphabet.randomElement(using: &generator)
-        })
+    /// 403 有两种完全不同的成因，光看状态码分不出来：Cloudflare 按指纹拦（返回挑战页 HTML），
+    /// 或者是站点的 CSRF/参数校验拒绝（返回 JSON）。这里先把响应归类，日志里直接给结论。
+    private static func diagnoseBody(_ body: String) -> String {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "空响应" }
+        let lowered = trimmed.lowercased()
+        if lowered.contains("cf-ray") || lowered.contains("challenge-platform")
+            || lowered.contains("attention required") || lowered.contains("just a moment") {
+            return "Cloudflare 拦截页"
+        }
+        if lowered.hasPrefix("{") || lowered.hasPrefix("[") { return "JSON" }
+        if lowered.contains("<html") { return "HTML（非 JSON）" }
+        return "纯文本"
+    }
+
+    private static func visibleTextPreview(_ body: String) -> String {
+        var text = body
+        if text.lowercased().contains("<html") {
+            text = text.replacingOccurrences(
+                of: "<(?:script|style)[\\s\\S]*?</(?:script|style)>",
+                with: " ",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            text = text.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        }
+        text = text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { $0.isEmpty == false }
+            .joined(separator: " ")
+        return String(text.prefix(220))
     }
 
     private static func isLoginMessage(_ message: String?) -> Bool {

@@ -95,9 +95,11 @@ enum SpaceReadmeAutomationScript {
           if (viaAPI) { finish(viaAPI); }
         });
 
-        timer = window.setTimeout(async () => {
-          const viaAPI = await tryFetchAndFill();
-          if (viaAPI) { finish(viaAPI); return; }
+        // 到点直接收工，**不再补发一次 API 请求**。原来这里是
+        // `await tryFetchAndFill()` 之后才 finish，等于"等满 timeoutMs
+        // + 再花一次网络往返"：真机实测 timeoutMs=6000 却耗掉 12.4 秒，
+        // 正好撞满外层 timeoutInterval=12，而这段时间全程握着全局页面动作锁。
+        timer = window.setTimeout(() => {
           finish({ ok: false, reason: 'timeout_empty', diagnose: diagnose() });
         }, timeoutMs);
 

@@ -537,9 +537,13 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         headerBlockStack.children = headerBlockChildren
         debugHeaderTimeIsOnSecondLine = headerChildren.isEmpty == false && hasTime
 
+        let textColumnWidth = Layout.textColumnWidth(
+            for: constrainedSize.max.width,
+            includingAvatar: hasDisplayableAuthor
+        )
         var textChildren: [ASLayoutElement] = headerBlockChildren.isEmpty ? [] : [headerBlockStack]
         if replyReference != nil {
-            textChildren.append(makeReplyReferenceCard())
+            textChildren.append(makeReplyReferenceCard(textColumnWidth: textColumnWidth))
         }
         for bodyNode in bodyNodes {
             textChildren.append(bodyNode)
@@ -552,10 +556,7 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         textStack.children = textChildren
         textStack.style.flexGrow = 1
         textStack.style.flexShrink = 1
-        if let textColumnWidth = Layout.textColumnWidth(
-            for: constrainedSize.max.width,
-            includingAvatar: hasDisplayableAuthor
-        ) {
+        if let textColumnWidth {
             textStack.style.width = ASDimension(unit: .points, value: textColumnWidth)
         }
 
@@ -733,11 +734,22 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         replyReferenceButtonNode.accessibilityLabel = "跳转到 \(replyReference.referencedComment.floorText ?? "引用楼层")"
     }
 
-    private func makeReplyReferenceCard() -> ASLayoutSpec {
-        replyReferenceAccentNode.style.width = ASDimension(unit: .points, value: AppDisplayScaleSettings.scaled(3))
+    private func makeReplyReferenceCard(textColumnWidth: CGFloat?) -> ASLayoutSpec {
+        let accentWidth = AppDisplayScaleSettings.scaled(3)
+        replyReferenceAccentNode.style.width = ASDimension(unit: .points, value: accentWidth)
         replyReferenceAccentNode.style.alignSelf = .stretch
         replyReferenceTextNode.style.flexGrow = 1
         replyReferenceTextNode.style.flexShrink = 1
+        // 不给宽度的话，Texture 求高时按"无限宽"量这段引用原文，结果就是一行：
+        // 超出卡片的部分连同后面的行一起被裁掉（真机 #18 的引用只剩前半句）。
+        // 把列宽扣掉色条和卡片左右内边距钉死，文本才会真正折行、卡片才会跟着长高。
+        let cardHorizontalPadding = AppDisplayScaleSettings.scaled(8) * 2
+        if let textColumnWidth {
+            replyReferenceTextNode.style.width = ASDimension(
+                unit: .points,
+                value: max(textColumnWidth - accentWidth - cardHorizontalPadding, 1)
+            )
+        }
 
         let row = ASStackLayoutSpec.horizontal()
         row.spacing = AppDisplayScaleSettings.scaled(8)

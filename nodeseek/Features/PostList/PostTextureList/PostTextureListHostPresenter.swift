@@ -24,6 +24,9 @@ final class PostTextureListHostPresenter: PostTextureListHostPresenterProtocol {
     private var pendingFirstPageRefresh = false
     private var specialFollowAutoFetchPagesRemaining = 0
     private var temporaryFailureRetryCount = 0
+    /// 首页已经失败、错误页已经显示给用户。用来挡住"恢复空白页"再拉一次，
+    /// 否则失败→恢复→再失败会自持成每 0.3 秒一次的循环。
+    private var firstPageLoadFailed = false
     private var temporaryFailureRetryWorkItem: DispatchWorkItem?
 
     init(
@@ -72,7 +75,12 @@ final class PostTextureListHostPresenter: PostTextureListHostPresenterProtocol {
         loadFirstPageIfNeeded()
     }
 
+    /// 只给"恢复可见页"这一条路用：首页已经失败并把错误显示出来时不能再重新拉。
+    /// 真机上失败→通知容器恢复空白页→再拉→再失败自持成循环，内版那次以每 0.3 秒
+    /// 一次打了 62 个请求，最后被 Cloudflare 限流回 429。
+    /// 用户主动的下拉、点错误页重试、切板块走的是别的方法，不受这里影响。
     func ensureFirstPageLoaded() {
+        guard firstPageLoadFailed == false else { return }
         loadFirstPageIfNeeded()
     }
     func refreshFirstPageKeepingContent() {
@@ -199,6 +207,7 @@ extension PostTextureListHostPresenter: PostTextureListHostInteractorOutput {
             return
         }
         let failedInitialLoad = hasLoadedFirstPage == false
+        firstPageLoadFailed = true
         isLoadingFirstPage = false
         isRefreshing = false
         isLoadingMore = false
@@ -245,6 +254,7 @@ private extension PostTextureListHostPresenter {
     func loadFirstPageIfNeeded() {
         guard !hasLoadedFirstPage else { return }
         guard !isLoadingFirstPage else { return }
+        firstPageLoadFailed = false
         isLoadingFirstPage = true
         isRefreshing = false
         isLoadingMore = false

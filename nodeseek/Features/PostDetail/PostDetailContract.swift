@@ -15,7 +15,9 @@ protocol PostDetailViewProtocol: AnyObject {
     func hideLoadingMoreComments()
     func hideLoading()
     func showError(message: String)
-    func showPostUnavailable(message: String)
+    /// 帖子打不开。`isPrivate` 为真时是「作者设为私有」，不是「帖子不存在」——
+    /// 站点没有删除帖子的功能，两者的文案和后续动作都不同。
+    func showPostUnavailable(message: String, isPrivate: Bool)
     func showToast(message: String)
     func setReplySubmitting(_ isSubmitting: Bool)
     func setFavoriteSubmitting(_ isSubmitting: Bool)
@@ -48,7 +50,7 @@ protocol PostDetailPresenterProtocol: AnyObject {
     func didApproachCommentEnd()
     func didTapRefreshCommentsAtEnd()
     func didRequestLatestComment()
-    func didTapSendReply(content: String)
+    func didTapSendReply(content: String, editCommentID: String?)
     func didTapFavorite()
     func didTapVote(optionIDs: [String])
     func didTapPostLike()
@@ -81,7 +83,7 @@ protocol PostDetailInteractorInput: AnyObject {
     func loadPostDetail()
     func loadPostDetail(page: Int)
     func cancelPendingLoad()
-    func submitReply(content: String)
+    func submitReply(content: String, editCommentID: String?)
     func addFavorite()
     func submitVote(optionIDs: [String])
     func removeFavorite()

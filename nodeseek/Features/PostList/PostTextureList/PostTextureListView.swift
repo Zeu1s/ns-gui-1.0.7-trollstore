@@ -523,7 +523,11 @@ extension PostTextureListView: ASTableDelegate {
         guard displayMode == .content, isPostSelectionLocked == false else {
             return
         }
-        tableNode.deselectRow(at: indexPath, animated: true)
+        // didSelectRowAt 给的 indexPath 已经是表格侧的，再交给 tableNode.deselectRow 会走
+        // convertIndexPathFromTableNode:waitingIfNeeded:YES 做一次多余的"节点→表格"转换，
+        // 而那个转换在主线程上同步等 Texture 的批量更新提交 —— 列表是重载最频繁的一屏，
+        // 卡死风险全在这里。取消选中是纯装饰操作，直接对底层表做即可。
+        tableNode.view.deselectRow(at: indexPath, animated: true)
         lockPostSelection()
         delegate?.postTextureListView(self, didSelectPostAt: indexPath.row)
     }

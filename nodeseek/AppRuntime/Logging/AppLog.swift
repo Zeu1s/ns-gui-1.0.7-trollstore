@@ -75,9 +75,13 @@ enum AppLog {
     }
 
     nonisolated static func error(_ type: AppLogType, _ message: @autoclosure () -> String) {
-        // 错误一律同步落盘：异步写排在队列里，进程被杀 / 崩溃 / OOM 时
-        // 队列里剩下的正是最该看到的那几行。
-        important(.error, type, message())
+        // 普通错误走异步：这条链上大多是"网络失败/解析失败"，量大且都在主线程附近，
+        // 同步落盘等于把磁盘延迟摊到业务线程上，错误一多就直接表现为卡顿。
+        //
+        // 真正"进程马上要没了"的那几处（未捕获异常、崩溃回调、看门狗报卡死、
+        // 上一次会话异常结束）仍然用 `important(...)` 同步落盘 ——
+        // 异步写排在队列里，进程被杀时队列里剩下的正是最该看到的那几行。
+        write(.error, type, message())
     }
 
     nonisolated static func log(_ level: AppLogLevel, _ type: AppLogType, _ message: @autoclosure () -> String) {
@@ -293,12 +297,16 @@ private final class AppLogFileWriter: @unchecked Sendable {
         try queue.sync {
             let directory = self.directoryOverride ?? Self.defaultDirectory()
             guard self.isManaged(file.url, in: directory) else { return }
+            // 正在写的这个文件被删掉之后，句柄还会往已解链的 inode 里写，
+            // 日志就再也看不见了 —— 先关掉，下一行 append() 会自己重开。
+            self.closeActiveHandle()
             try FileManager.default.removeItem(at: file.url)
         }
     }
 
     nonisolated func deleteAllLogFiles() throws {
         try queue.sync {
+            self.closeActiveHandle()
             try self.deleteAllLogFiles(in: self.directoryOverride ?? Self.defaultDirectory())
         }
     }
@@ -324,6 +332,8 @@ private final class AppLogFileWriter: @unchecked Sendable {
     #if DEBUG
     nonisolated func setDirectoryOverride(_ directory: URL?) {
         queue.sync {
+            // 换目录时必须把手上的句柄关掉，否则后续行还会写进旧目录那个文件里。
+            closeActiveHandle()
             directoryOverride = directory
         }
     }
@@ -333,25 +343,69 @@ private final class AppLogFileWriter: @unchecked Sendable {
         queue.sync {}
     }
 
+    /// 当前打开的日志分段。只有 `append()` / `openSegment()` / `closeActiveHandle()`
+    /// 会碰这三个字段，而它们都跑在同一把串行 `queue` 上，所以不需要额外加锁。
+    private var activeHandle: FileHandle?
+    private var activeSegment: String?
+    private var activeDirectoryPath: String?
+
     private func append(level: AppLogLevel, type: AppLogType, message: String) {
         let directory = directoryOverride ?? Self.defaultDirectory()
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let line = "\(Self.timestamp()) [\(level.rawValue)] [\(type.rawValue)] \(message)\n"
-            let logURL = Self.logURL(in: directory, date: Date())
-            let data = Data(line.utf8)
-            if FileManager.default.fileExists(atPath: logURL.path) {
-                let handle = try FileHandle(forWritingTo: logURL)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: data)
-            } else {
-                try data.write(to: logURL, options: .atomic)
+        let now = Date()
+        let segment = Self.segmentDateString(for: now)
+        let data = Data(
+            "\(Self.timestamp()) [\(level.rawValue)] [\(type.rawValue)] \(message)\n".utf8
+        )
+
+        // 分段没变就接着用同一个句柄：一行日志从 5 次系统调用（stat+open+seek+write+close）
+        // 降到 1 次。`important(...)` 那条同步落盘的路径直接把收益摊到调用线程上，
+        // 异步路径也让串行队列更快排空。
+        if activeHandle == nil || activeSegment != segment || activeDirectoryPath != directory.path {
+            do {
+                try openSegment(segment, in: directory)
+            } catch {
+                Logger(subsystem: "com.nodeseek.app", category: "Logging")
+                    .error("日志分段打开失败: \(error.localizedDescription, privacy: .public)")
+                return
             }
-        } catch {
-            Logger(subsystem: "com.nodeseek.app", category: "Logging")
-                .error("文件日志写入失败: \(error.localizedDescription, privacy: .public)")
         }
+        guard let handle = activeHandle else { return }
+
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            // 句柄失效（用户在设置里删了日志文件、或系统回收）：重开一次再写，别丢这一行。
+            closeActiveHandle()
+            do {
+                try openSegment(segment, in: directory)
+                try activeHandle?.write(contentsOf: data)
+            } catch {
+                Logger(subsystem: "com.nodeseek.app", category: "Logging")
+                    .error("文件日志写入失败: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    private func openSegment(_ segment: String, in directory: URL) throws {
+        closeActiveHandle()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let logURL = directory.appendingPathComponent("\(Self.segmentPrefix)\(segment)\(Self.segmentSuffix)")
+        if FileManager.default.fileExists(atPath: logURL.path) == false {
+            // 先建空文件：FileHandle 只能打开已存在的文件。
+            try Data().write(to: logURL)
+        }
+        let handle = try FileHandle(forWritingTo: logURL)
+        try handle.seekToEnd()
+        activeHandle = handle
+        activeSegment = segment
+        activeDirectoryPath = directory.path
+    }
+
+    private func closeActiveHandle() {
+        try? activeHandle?.close()
+        activeHandle = nil
+        activeSegment = nil
+        activeDirectoryPath = nil
     }
 
     private func files(in directory: URL) throws -> [AppLogFile] {
@@ -417,23 +471,33 @@ private final class AppLogFileWriter: @unchecked Sendable {
             || (fileName.hasPrefix(crashPrefix) && fileName.hasSuffix(segmentSuffix))
     }
 
-    private static func segmentDateString(for date: Date) -> String {
+    // 分段名每行日志都要算一次，所以和 timestampFormatter 一样复用同一套对象：
+    // 只在串行 queue 上访问，每次新建 Calendar + DateFormatter 是白扔两次分配。
+    nonisolated(unsafe) private static let segmentCalendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
-        let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        return calendar
+    }()
+
+    nonisolated(unsafe) private static let segmentFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyyMMdd-HHmm"
+        return formatter
+    }()
+
+    private static func segmentDateString(for date: Date) -> String {
+        let components = segmentCalendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
         let minute = (components.minute ?? 0) / 10 * 10
-        let normalized = calendar.date(from: DateComponents(
+        let normalized = segmentCalendar.date(from: DateComponents(
             year: components.year,
             month: components.month,
             day: components.day,
             hour: components.hour,
             minute: minute
         )) ?? date
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
-        formatter.dateFormat = "yyyyMMdd-HHmm"
-        return formatter.string(from: normalized)
+        return segmentFormatter.string(from: normalized)
     }
 
     private static func displayName(for fileName: String, fallbackDate: Date?) -> String {

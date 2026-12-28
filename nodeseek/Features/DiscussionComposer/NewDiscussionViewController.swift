@@ -32,6 +32,7 @@ final class NewDiscussionViewController: UIViewController {
     ]
 
     private let client: NodeSeekDiscussionSubmitting
+    private let voteClient: NodeSeekVoteCreating
     private let nodeImageAPIKeyStore: NodeImageAPIKeyStoring
     private let nodeImageUploadClient: NodeImageUploading
     private let scrollView = UIScrollView()
@@ -43,6 +44,17 @@ final class NewDiscussionViewController: UIViewController {
     private let editorPlaceholderLabel = UILabel()
     private let activityIndicator = UIActivityIndicatorView(style: .medium)
 
+    private let voteSectionStack = UIStackView()
+    private let voteSwitch = UISwitch()
+    private let voteContainer = UIStackView()
+    private let voteTitleField = UITextField()
+    private let voteOptionsStack = UIStackView()
+    private let addOptionButton = UIButton(type: .system)
+    private let optionCountLabel = UILabel()
+    private let voteMultipleSwitch = UISwitch()
+    private let votePublicSwitch = UISwitch()
+    private var createdVoteCache: (fingerprint: String, voteID: Int)?
+
     private var selectedCategory = NewDiscussionViewController.categories[0]
     private var selectedRank = 0
     private var isSubmitting = false
@@ -50,10 +62,12 @@ final class NewDiscussionViewController: UIViewController {
 
     init(
         client: NodeSeekDiscussionSubmitting = NodeSeekDiscussionClient(),
+        voteClient: NodeSeekVoteCreating = NodeSeekVoteClient(),
         nodeImageAPIKeyStore: NodeImageAPIKeyStoring = KeychainNodeImageAPIKeyStore(),
         nodeImageUploadClient: NodeImageUploading = NodeImageUploadClient()
     ) {
         self.client = client
+        self.voteClient = voteClient
         self.nodeImageAPIKeyStore = nodeImageAPIKeyStore
         self.nodeImageUploadClient = nodeImageUploadClient
         super.init(nibName: nil, bundle: nil)
@@ -160,14 +174,13 @@ final class NewDiscussionViewController: UIViewController {
             editorTextView.heightAnchor.constraint(greaterThanOrEqualToConstant: 260)
         ])
 
-        let imageItem = UIBarButtonItem(
-            image: UIImage(systemName: "photo"),
-            style: .plain,
-            target: self,
-            action: #selector(imageTapped)
-        )
-        imageItem.accessibilityLabel = "插入图片"
-        editorTextView.setSupplementaryAccessoryItems([imageItem])
+        // 图片入口现在由编辑器自己提供（每个编辑场景都有，不再只有发帖页），
+        // 这里只负责接上"从相册上传"这一步该做什么。
+        editorTextView.onPickImage = { [weak self] in
+            self?.pickImageForDiscussion()
+        }
+
+        configureVoteSection()
 
         let helperLabel = UILabel()
         helperLabel.text = "支持 Markdown 和图片链接"
@@ -181,6 +194,7 @@ final class NewDiscussionViewController: UIViewController {
         contentView.addSubview(titleContainer)
         contentView.addSubview(menuStack)
         contentView.addSubview(editorTextView)
+        contentView.addSubview(voteSectionStack)
         contentView.addSubview(helperLabel)
         view.addSubview(activityIndicator)
         NSLayoutConstraint.activate([
@@ -197,8 +211,12 @@ final class NewDiscussionViewController: UIViewController {
             editorTextView.trailingAnchor.constraint(equalTo: titleContainer.trailingAnchor),
             editorTextView.topAnchor.constraint(equalTo: menuStack.bottomAnchor, constant: 12),
 
+            voteSectionStack.leadingAnchor.constraint(equalTo: titleContainer.leadingAnchor),
+            voteSectionStack.trailingAnchor.constraint(equalTo: titleContainer.trailingAnchor),
+            voteSectionStack.topAnchor.constraint(equalTo: editorTextView.bottomAnchor, constant: 12),
+
             helperLabel.leadingAnchor.constraint(equalTo: titleContainer.leadingAnchor),
-            helperLabel.topAnchor.constraint(equalTo: editorTextView.bottomAnchor, constant: 8),
+            helperLabel.topAnchor.constraint(equalTo: voteSectionStack.bottomAnchor, constant: 8),
             helperLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20),
 
             activityIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -247,7 +265,8 @@ final class NewDiscussionViewController: UIViewController {
         presentActionSheet(alert, from: visibilityButton)
     }
 
-    @objc private func imageTapped() {
+    /// 编辑器工具栏的"图片 → 从相册上传"走这里。
+    @objc func pickImageForDiscussion() {
         if nodeImageAPIKeyStore.apiKey()?.isEmpty == false {
             presentPhotoLibraryPicker()
             return
@@ -267,6 +286,9 @@ final class NewDiscussionViewController: UIViewController {
             return
         }
         guard isSubmitting == false else { return }
+        if voteSwitch.isOn, validatedVoteConfiguration() == nil {
+            return
+        }
 
         let draft = NodeSeekDiscussionDraft(
             title: title,
@@ -278,7 +300,7 @@ final class NewDiscussionViewController: UIViewController {
             confirmInsideDiscussionSubmission(draft, title: title)
             return
         }
-        submit(draft, title: title)
+        confirmVoteThenSubmit(draft, title: title)
     }
 
     private func confirmInsideDiscussionSubmission(_ draft: NodeSeekDiscussionDraft, title: String) {
@@ -289,7 +311,7 @@ final class NewDiscussionViewController: UIViewController {
         )
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "继续", style: .default) { [weak self] _ in
-            self?.submit(draft, title: title)
+            self?.confirmVoteThenSubmit(draft, title: title)
         })
         present(alert, animated: true)
     }
@@ -315,6 +337,278 @@ final class NewDiscussionViewController: UIViewController {
         }
     }
 
+    // MARK: - 投票
+
+    private struct VoteConfiguration {
+        let title: String
+        let items: [String]
+        let multiple: Bool
+        let isPublic: Bool
+    }
+
+    private func configureVoteSection() {
+        voteSectionStack.axis = .vertical
+        voteSectionStack.spacing = 10
+        voteSectionStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let toggleLabel = UILabel()
+        toggleLabel.text = "添加投票"
+        toggleLabel.font = .preferredFont(forTextStyle: .body)
+        toggleLabel.textColor = .label
+        toggleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        voteSwitch.isOn = false
+        voteSwitch.addTarget(self, action: #selector(voteSwitchChanged), for: .valueChanged)
+        let toggleRow = UIStackView(arrangedSubviews: [toggleLabel, voteSwitch])
+        toggleRow.axis = .horizontal
+        toggleRow.alignment = .center
+        toggleRow.spacing = 10
+
+        voteTitleField.placeholder = "投票问题"
+        voteTitleField.font = .preferredFont(forTextStyle: .body)
+        voteTitleField.textColor = .label
+        voteTitleField.borderStyle = .none
+        voteTitleField.clearButtonMode = .whileEditing
+        voteTitleField.returnKeyType = .next
+        voteTitleField.delegate = self
+        voteTitleField.accessibilityLabel = "投票问题"
+        voteTitleField.translatesAutoresizingMaskIntoConstraints = false
+        let voteTitleContainer = UIView()
+        voteTitleContainer.backgroundColor = .secondarySystemBackground
+        voteTitleContainer.layer.cornerRadius = 8
+        voteTitleContainer.translatesAutoresizingMaskIntoConstraints = false
+        voteTitleContainer.addSubview(voteTitleField)
+        NSLayoutConstraint.activate([
+            voteTitleField.leadingAnchor.constraint(equalTo: voteTitleContainer.leadingAnchor, constant: 12),
+            voteTitleField.trailingAnchor.constraint(equalTo: voteTitleContainer.trailingAnchor, constant: -12),
+            voteTitleField.topAnchor.constraint(equalTo: voteTitleContainer.topAnchor, constant: 4),
+            voteTitleField.bottomAnchor.constraint(equalTo: voteTitleContainer.bottomAnchor, constant: -4),
+            voteTitleContainer.heightAnchor.constraint(equalToConstant: 46)
+        ])
+
+        voteOptionsStack.axis = .vertical
+        voteOptionsStack.spacing = 8
+
+        var addConfiguration = UIButton.Configuration.tinted()
+        addConfiguration.title = "添加选项"
+        addConfiguration.image = UIImage(systemName: "plus.circle")
+        addConfiguration.imagePadding = 5
+        addConfiguration.baseForegroundColor = .label
+        addConfiguration.baseBackgroundColor = .secondarySystemBackground
+        addConfiguration.cornerStyle = .fixed
+        addOptionButton.configuration = addConfiguration
+        addOptionButton.addTarget(self, action: #selector(addOptionTapped), for: .touchUpInside)
+        optionCountLabel.font = .preferredFont(forTextStyle: .footnote)
+        optionCountLabel.textColor = .secondaryLabel
+        optionCountLabel.textAlignment = .right
+        optionCountLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let addRow = UIStackView(arrangedSubviews: [addOptionButton, optionCountLabel])
+        addRow.axis = .horizontal
+        addRow.alignment = .center
+        addRow.spacing = 10
+
+        let multipleRow = makeVoteToggleRow(title: "允许多选", switchView: voteMultipleSwitch)
+        let publicRow = makeVoteToggleRow(title: "公开投票人", switchView: votePublicSwitch)
+
+        let warningLabel = UILabel()
+        warningLabel.text = "投票创建后，标题和选项不能修改。"
+        warningLabel.font = .preferredFont(forTextStyle: .footnote)
+        warningLabel.textColor = .secondaryLabel
+        warningLabel.numberOfLines = 0
+
+        voteContainer.axis = .vertical
+        voteContainer.spacing = 10
+        voteContainer.isHidden = true
+        [voteTitleContainer, voteOptionsStack, addRow, multipleRow, publicRow, warningLabel].forEach {
+            voteContainer.addArrangedSubview($0)
+        }
+        voteSectionStack.addArrangedSubview(toggleRow)
+        voteSectionStack.addArrangedSubview(voteContainer)
+    }
+
+    private func makeVoteToggleRow(title: String, switchView: UISwitch) -> UIStackView {
+        let label = UILabel()
+        label.text = title
+        label.font = .preferredFont(forTextStyle: .body)
+        label.textColor = .label
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        switchView.isOn = false
+        let row = UIStackView(arrangedSubviews: [label, switchView])
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 10
+        return row
+    }
+
+    @objc private func voteSwitchChanged() {
+        voteContainer.isHidden = voteSwitch.isOn == false
+        if voteSwitch.isOn, voteOptionsStack.arrangedSubviews.isEmpty {
+            voteOptionsStack.addArrangedSubview(makeOptionRow(text: ""))
+            voteOptionsStack.addArrangedSubview(makeOptionRow(text: ""))
+            refreshOptionRowsState()
+        }
+    }
+
+    private func makeOptionRow(text: String) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .secondarySystemBackground
+        container.layer.cornerRadius = 8
+        container.translatesAutoresizingMaskIntoConstraints = false
+        let field = UITextField()
+        field.text = text
+        field.font = .preferredFont(forTextStyle: .body)
+        field.textColor = .label
+        field.borderStyle = .none
+        field.clearButtonMode = .whileEditing
+        field.returnKeyType = .next
+        field.delegate = self
+        field.translatesAutoresizingMaskIntoConstraints = false
+        let deleteButton = UIButton(type: .system)
+        deleteButton.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+        deleteButton.tintColor = .tertiaryLabel
+        deleteButton.addTarget(self, action: #selector(deleteOptionTapped(_:)), for: .touchUpInside)
+        deleteButton.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(field)
+        container.addSubview(deleteButton)
+        NSLayoutConstraint.activate([
+            field.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            field.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            field.trailingAnchor.constraint(equalTo: deleteButton.leadingAnchor, constant: -6),
+            deleteButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            deleteButton.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            deleteButton.widthAnchor.constraint(equalToConstant: 28),
+            deleteButton.heightAnchor.constraint(equalToConstant: 28),
+            container.heightAnchor.constraint(equalToConstant: 44)
+        ])
+        return container
+    }
+
+    @objc private func addOptionTapped() {
+        guard voteOptionsStack.arrangedSubviews.count < 20 else { return }
+        let row = makeOptionRow(text: "")
+        voteOptionsStack.addArrangedSubview(row)
+        refreshOptionRowsState()
+        firstTextField(in: row)?.becomeFirstResponder()
+    }
+
+    @objc private func deleteOptionTapped(_ sender: UIButton) {
+        var row: UIView? = sender
+        while let current = row, current.superview !== voteOptionsStack {
+            row = current.superview
+        }
+        guard let row, voteOptionsStack.arrangedSubviews.count > 2 else { return }
+        row.removeFromSuperview()
+        refreshOptionRowsState()
+    }
+
+    private func refreshOptionRowsState() {
+        let rows = voteOptionsStack.arrangedSubviews
+        rows.enumerated().forEach { index, row in
+            firstTextField(in: row)?.placeholder = "选项 \(index + 1)"
+            firstButton(in: row)?.isHidden = rows.count <= 2
+        }
+        optionCountLabel.text = "\(rows.count) / 20"
+        addOptionButton.isEnabled = rows.count < 20
+    }
+
+    private func firstTextField(in view: UIView) -> UITextField? {
+        if let field = view as? UITextField { return field }
+        for subview in view.subviews {
+            if let found = firstTextField(in: subview) { return found }
+        }
+        return nil
+    }
+
+    private func firstButton(in view: UIView) -> UIButton? {
+        if let button = view as? UIButton { return button }
+        for subview in view.subviews {
+            if let found = firstButton(in: subview) { return found }
+        }
+        return nil
+    }
+
+    private func optionFieldsInOrder() -> [UITextField] {
+        voteOptionsStack.arrangedSubviews.compactMap { firstTextField(in: $0) }
+    }
+
+    private func validatedVoteConfiguration() -> VoteConfiguration? {
+        let voteTitle = voteTitleField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard voteTitle.isEmpty == false else {
+            presentError("投票问题不能为空。")
+            return nil
+        }
+        let items = optionFieldsInOrder()
+            .map { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+            .filter { $0.isEmpty == false }
+        guard items.count >= 2 else {
+            presentError("投票至少需要 2 个选项。")
+            return nil
+        }
+        return VoteConfiguration(
+            title: voteTitle,
+            items: items,
+            multiple: voteMultipleSwitch.isOn,
+            isPublic: votePublicSwitch.isOn
+        )
+    }
+
+    private func confirmVoteThenSubmit(_ draft: NodeSeekDiscussionDraft, title: String) {
+        guard voteSwitch.isOn else {
+            submit(draft, title: title)
+            return
+        }
+        guard let config = validatedVoteConfiguration() else { return }
+        let alert = UIAlertController(
+            title: "创建投票并发布",
+            message: "将先创建投票「\(config.title)」（\(config.items.count) 个选项\(config.multiple ? "，允许多选" : "")）再发布帖子。\n投票创建后，标题和选项不能修改。",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "创建并发布", style: .default) { [weak self] _ in
+            self?.createVoteThenSubmit(draft, title: title, config: config)
+        })
+        present(alert, animated: true)
+    }
+
+    private func createVoteThenSubmit(_ draft: NodeSeekDiscussionDraft, title: String, config: VoteConfiguration) {
+        let fingerprint = Self.voteFingerprint(config)
+        setSubmitting(true)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let voteID: Int
+                if let cache = createdVoteCache, cache.fingerprint == fingerprint {
+                    voteID = cache.voteID
+                } else {
+                    voteID = try await voteClient.createVote(
+                        title: config.title,
+                        multiple: config.multiple,
+                        isPublic: config.isPublic,
+                        items: config.items
+                    )
+                    createdVoteCache = (fingerprint: fingerprint, voteID: voteID)
+                }
+                guard Task.isCancelled == false else { return }
+                setSubmitting(false)
+                let finalDraft = NodeSeekDiscussionDraft(
+                    title: draft.title,
+                    content: draft.content + NodeSeekVoteClient.marker(voteID: voteID),
+                    category: draft.category,
+                    rank: draft.rank
+                )
+                submit(finalDraft, title: title)
+            } catch {
+                guard Task.isCancelled == false else { return }
+                setSubmitting(false)
+                presentError(error.localizedDescription)
+            }
+        }
+    }
+
+    private static func voteFingerprint(_ config: VoteConfiguration) -> String {
+        ([config.title] + config.items + [config.multiple ? "M" : "S", config.isPublic ? "P" : "A"])
+            .joined(separator: "\u{1F}")
+    }
+
     private func updateCategoryButtonTitle() {
         var configuration = categoryButton.configuration
         configuration?.title = selectedCategory.title
@@ -336,6 +630,7 @@ final class NewDiscussionViewController: UIViewController {
 
     private func setSubmitting(_ submitting: Bool) {
         isSubmitting = submitting
+        voteSectionStack.isUserInteractionEnabled = !submitting
         titleField.isEnabled = !submitting
         categoryButton.isEnabled = !submitting
         visibilityButton.isEnabled = !submitting
@@ -457,7 +752,22 @@ final class NewDiscussionViewController: UIViewController {
 
 extension NewDiscussionViewController: UITextFieldDelegate, UITextViewDelegate {
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-        editorTextView.becomeFirstResponder()
+        if textField === titleField {
+            editorTextView.becomeFirstResponder()
+            return false
+        }
+        if textField === voteTitleField {
+            optionFieldsInOrder().first?.becomeFirstResponder()
+            return false
+        }
+        let fields = optionFieldsInOrder()
+        if let index = fields.firstIndex(of: textField) {
+            if index + 1 < fields.count {
+                fields[index + 1].becomeFirstResponder()
+            } else {
+                textField.resignFirstResponder()
+            }
+        }
         return false
     }
 

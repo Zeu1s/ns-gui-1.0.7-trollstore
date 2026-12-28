@@ -46,7 +46,7 @@ struct ReplyAuthorContextMenuTests {
         #expect(text == "正文第一行\n正文第二行")
     }
 
-    @Test func copySheetCopiesSelectedReplyTextAndDefaultsToAllText() throws {
+    @Test func copySheetCopiesOnlyTheSelectedReplyText() throws {
         var copiedStrings: [String] = []
         let viewController = CommentCopySheetViewController(
             text: "第一行\n第二行",
@@ -57,14 +57,20 @@ struct ReplyAuthorContextMenuTests {
 
         let textView = try #require(viewController.view.firstTextView(accessibilityIdentifier: "comment-copy-text-view"))
         #expect(textView.text == "第一行\n第二行")
-        #expect(textView.selectedRange == NSRange(location: 0, length: (textView.text as NSString).length))
+        // 打开时不再自动全选：以前长按复制只能整条拷走，想拷其中一段得先拖满屏的选区手柄。
+        #expect(textView.selectedRange.length == 0)
+
+        // 没有选区时点复制不写剪贴板，避免"以为选段生效了、其实拷了全文"
+        viewController.copySelection()
+        #expect(copiedStrings.isEmpty)
 
         textView.selectedRange = NSRange(location: 4, length: 3)
         viewController.copySelection()
-        textView.selectedRange = NSRange(location: 0, length: 0)
-        viewController.copySelection()
+        #expect(copiedStrings == ["第二行"])
 
-        #expect(copiedStrings == ["第二行", "第一行\n第二行"])
+        // 「全选」保留原来一键拷全文的路径
+        viewController.selectAll()
+        #expect(textView.selectedRange == NSRange(location: 0, length: (textView.text as NSString).length))
     }
 
     @Test func copySheetPrimaryButtonUsesDarkModeFriendlyColor() throws {

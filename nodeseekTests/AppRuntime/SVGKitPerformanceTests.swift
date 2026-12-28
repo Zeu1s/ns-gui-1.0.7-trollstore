@@ -14,9 +14,15 @@ final class SVGKitPerformanceTests: XCTestCase {
     private let avatarRenderSize = CGSize(width: 56, height: 56)
     private lazy var svgData: Data = makeAvatarLikeSVGData()
 
-    func testSVGKitRenderingRunsOnMainThreadWhenRequestedFromBackgroundQueue() {
+    /// 后台请求 SVG 时，光栅化**不许**弹回主线程。
+    ///
+    /// 这条断言是反过来的：老代码在这里写的是 `XCTAssertTrue(observedMainThread)`，
+    /// 把"后台调用一律 main.sync 回主线程"当成了契约锁住 —— 而那个行为正是掉帧的根因
+    /// （异步解码是假的，主线程被借去画每一张头像/贴纸）。
+    /// 现在所有渲染排在一条专用串行队列上：并发被收成一个，主线程不再参与。
+    func testBackgroundSVGRequestDoesNotBorrowMainThread() {
         let expectation = expectation(description: "后台请求完成")
-        var observedMainThread = false
+        var observedMainThread = true
 
         SVGImageRenderer.renderThreadObserver = { observedMainThread = $0 }
         defer { SVGImageRenderer.renderThreadObserver = nil }
@@ -28,7 +34,7 @@ final class SVGKitPerformanceTests: XCTestCase {
         }
 
         wait(for: [expectation], timeout: 3)
-        XCTAssertTrue(observedMainThread)
+        XCTAssertFalse(observedMainThread)
     }
 
     func testSVGKitParseAndRasterizePerformance() throws {

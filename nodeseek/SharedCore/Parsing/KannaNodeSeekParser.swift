@@ -536,11 +536,19 @@ struct KannaNodeSeekParser: NodeSeekParser {
             isFavoriteCollected: isFavoriteCollected,
             isRestricted: restrictedNotice != nil,
             vote: vote,
+            hasVoteMountMarker: html.contains("vote-editor-mount"),
             comments: comments,
             page: page,
             pagination: pagination,
             isLastPage: document.at_xpath(XPathRules.postDetailNextPage) == nil
         )
+    }
+
+    /// 诊断用：帖子页 temp-script 中 postData 的顶层键名。
+    /// 投票数据是否随 postData 一起下发，决定投票状态能不能免 WebView 直读；
+    /// 先靠上层的一次性日志把键名定死，再决定要不要做直读。
+    func postDataTopLevelKeys(in html: String) -> [String] {
+        decodePostDataJSON(in: html).map { $0.keys.sorted() } ?? []
     }
 
     private func parsePostVote(in document: HTMLDocument) -> PostVote? {
@@ -798,7 +806,8 @@ struct KannaNodeSeekParser: NodeSeekParser {
             chickenLegCount: chickenLegCount,
             isChickenLegClicked: parseReactionClicked(in: item, kind: .chickenLeg),
             opposeCount: opposeCount,
-            isOpposeClicked: parseReactionClicked(in: item, kind: .oppose)
+            isOpposeClicked: parseReactionClicked(in: item, kind: .oppose),
+            sourceMarkdown: reactionConfiguration?.sourceMarkdown(forCommentID: id)
         )
     }
 
@@ -944,6 +953,13 @@ struct KannaNodeSeekParser: NodeSeekParser {
 
             return nil
         }
+
+        /// 编辑评论用的原文预填只认 `data-comment-id` 精确命中。
+        /// 楼层回退匹配（`commentConfiguration(for:)` 的第二条分支）可能把别人的
+        /// 原文配到这一楼，宁可拿不到原文也不要填错。
+        func sourceMarkdown(forCommentID commentID: String) -> String? {
+            commentsByID[commentID]?.markdown
+        }
     }
 
     private struct CommentReactionConfiguration {
@@ -952,6 +968,7 @@ struct KannaNodeSeekParser: NodeSeekParser {
         let likeCount: Int?
         let chickenLegCount: Int?
         let opposeCount: Int?
+        let markdown: String?
     }
 
     private func parsePostReactionConfiguration(in document: HTMLDocument) -> PostReactionConfiguration? {
@@ -1052,7 +1069,12 @@ struct KannaNodeSeekParser: NodeSeekParser {
             floorIndex: intValue(in: comment, keys: ["floorIndex", "floor"]),
             likeCount: intValue(in: comment, keys: ["upvoteCount"]),
             chickenLegCount: intValue(in: comment, keys: ["likeCount"]),
-            opposeCount: intValue(in: comment, keys: ["dislikeCount"])
+            opposeCount: intValue(in: comment, keys: ["dislikeCount"]),
+            // 原文必须逐字保留：markdown 的缩进本身就是语法（4 空格 = 代码块），
+            // 用 stringValue 会把首尾空白吃掉。只把"全是空白"当成没有原文。
+            markdown: (comment["markdown"] as? String).flatMap { value in
+                value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+            }
         )
     }
 
@@ -1200,7 +1222,7 @@ struct PostDataExtras {
     let categoryWord: String?
 }
 
-fileprivate func decodePostDataExtras(in html: String) -> PostDataExtras? {
+fileprivate func decodePostDataJSON(in html: String) -> [String: Any]? {
     guard let regex = try? NSRegularExpression(pattern: "<script id=\"temp-script\"[^>]*>([A-Za-z0-9+/=\\s]+)</script>") else { return nil }
     let nshtml = html as NSString
     guard let match = regex.firstMatch(in: html, options: [], range: NSRange(location: 0, length: nshtml.length)),
@@ -1213,6 +1235,11 @@ fileprivate func decodePostDataExtras(in html: String) -> PostDataExtras? {
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         return nil
     }
+    return json
+}
+
+fileprivate func decodePostDataExtras(in html: String) -> PostDataExtras? {
+    guard let json = decodePostDataJSON(in: html) else { return nil }
     let views = (json["views"] as? NSNumber)?.intValue
     let categoryWord = json["categoryWord"] as? String
     return PostDataExtras(views: views, categoryWord: categoryWord)

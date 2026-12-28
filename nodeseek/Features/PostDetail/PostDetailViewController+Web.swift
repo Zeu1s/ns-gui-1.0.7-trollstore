@@ -377,7 +377,13 @@ extension PostDetailViewController {
         testHighlightedAnchorID = normalizedAnchorText(anchorID)
         testPresentedLoadedCommentID = nil
         #endif
-        tableNode.scrollToRow(at: indexPath, at: .middle, animated: true)
+        // 必须滚底层 UITableView，不能用 tableNode.scrollToRow。
+        // ASTableNode 的那个方法会先走 convertIndexPathFromTableNode:waitingIfNeeded:YES，
+        // 映射拿不到时它调 waitUntilAllUpdatesAreCommitted，在主线程上同步等 ASDataController
+        // 的主串行队列；而 reloadTableData 刚排下去的建节点任务正等着主线程空出来才能跑 ——
+        // 两边互等，整卡死（真机堆栈：__ulock_wait ← _scheduleBlockOnMainSerialQueue ← convertIndexPath…）。
+        // 滚动是只读操作，不碰 Texture 的 pending/visible 映射，直接滚不会让两边失步。
+        scrollDetailTable(toRow: indexPath.row, position: .middle, animated: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             guard let self else { return }
             switch self.tableNode.nodeForRow(at: indexPath) {
@@ -389,6 +395,36 @@ extension PostDetailViewController {
                 break
             }
         }
+    }
+
+    /// 等底层 UITableView 真的有了这一行再滚。
+    /// `reloadTableData()` 是异步提交的：模型已经换成 10 行，底层表还停在骨架那 5 行
+    /// （1 + `skeletonCommentRowCount`=4）。这时拿模型算出来的 row 去滚，
+    /// `ASTableView validateIndexPath:` 会直接抛
+    /// NSInternalInconsistencyException（真机崩溃：invalid item 9 in section 0, item count = 5）。
+    /// 以前用 tableNode.scrollToRow 不会崩，是因为它同步等数据源 —— 代价是整卡死。
+    func scrollDetailTable(
+        toRow row: Int,
+        position: UITableView.ScrollPosition,
+        animated: Bool,
+        attempt: Int = 0
+    ) {
+        let sectionCount = tableNode.view.numberOfSections
+        let rowCount = sectionCount > 0 ? tableNode.view.numberOfRows(inSection: 0) : 0
+        guard row >= 0, row < rowCount else {
+            guard attempt < 40 else {
+                AppLog.warning(.postDetail, "跳过滚动: 底层表行数一直没跟上模型, row=\(row), 底层行数=\(rowCount), 模型行数=\(detailRows.count)")
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.scrollDetailTable(toRow: row, position: position, animated: animated, attempt: attempt + 1)
+            }
+            return
+        }
+        if attempt > 0 {
+            AppLog.debug(.postDetail, "等到底层表提交后才滚: row=\(row), 重试次数=\(attempt)")
+        }
+        tableNode.view.scrollToRow(at: IndexPath(row: row, section: 0), at: position, animated: animated)
     }
 
     func indexPathForCurrentPageAnchor(_ anchorID: String) -> IndexPath? {

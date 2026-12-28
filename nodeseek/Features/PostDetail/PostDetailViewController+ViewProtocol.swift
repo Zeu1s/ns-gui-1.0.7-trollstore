@@ -78,22 +78,23 @@ extension PostDetailViewController: PostDetailViewProtocol {
         present(alert, animated: true)
     }
 
-    /// 帖子已删除/私有化/页码无效：重试无意义，返回为主操作。
-    func showPostUnavailable(message: String) {
+    /// 帖子打不开。站点没有删除帖子的功能，所以"私有化"才是这一类的主要情况：
+    /// 文案直接用站点原话，不再说"可能已删除"；去掉"在浏览器打开"这个对私有帖
+    /// 毫无意义的出口；倒计时走字，走完自己关窗再返回。
+    func showPostUnavailable(message: String, isPrivate: Bool) {
         cancelPendingInitialContentReveal()
         hideLoadingSkeleton()
-        let alert = UIAlertController(title: "帖子无法查看", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "返回", style: .default) { [weak self] _ in
-            guard let self else { return }
-            navigationController?.popViewController(animated: true)
-        })
-        if sourcePostURL != nil {
-            alert.addAction(UIAlertAction(title: "在浏览器打开", style: .default) { [weak self] _ in
-                self?.openInBrowserTapped()
-            })
+        PostUnavailableNoticeView.present(
+            in: view,
+            title: isPrivate ? "该帖子已私有化" : "帖子无法查看",
+            body: message,
+            autoReturnSeconds: isPrivate ? Self.privatePostAutoReturnSeconds : nil
+        ) { [weak self] in
+            self?.navigationController?.popViewController(animated: true)
         }
-        present(alert, animated: true)
     }
+
+    private static let privatePostAutoReturnSeconds = 3
 
     func showToast(message: String) {
         toastHideWorkItem?.cancel()
@@ -374,7 +375,9 @@ extension PostDetailViewController: PostDetailViewProtocol {
                   let row = self.detailRows.lastIndex(where: { if case .comment = $0 { return true }; return false }) else {
                 return
             }
-            self.tableNode.scrollToRow(at: IndexPath(row: row, section: 0), at: .bottom, animated: true)
+            // 滚底层表，避开 ASTableNode 的同步等待，见 scrollToCurrentPageAnchor 注释；
+            // 行数没跟上时 scrollDetailTable 会等下一拍，别在这里直接抛。
+            self.scrollDetailTable(toRow: row, position: .bottom, animated: true)
         }
     }
 
@@ -647,11 +650,8 @@ extension PostDetailViewController: PostDetailViewProtocol {
             #endif
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.tableNode.scrollToRow(
-                    at: IndexPath(row: targetRow, section: 0),
-                    at: .top,
-                    animated: false
-                )
+                // 同上：reloadTableData 提交是异步的，这里等底层表真有这一行再滚。
+                self.scrollDetailTable(toRow: targetRow, position: .top, animated: false)
             }
         }
 
@@ -695,13 +695,13 @@ extension PostDetailViewController: PostDetailViewProtocol {
         var configuration = inlineReplySendButton.configuration ?? UIButton.Configuration.plain()
         configuration.showsActivityIndicator = isSubmitting
         configuration.image = nil
-        configuration.title = isSubmitting ? nil : "发送"
+        configuration.title = isSubmitting ? nil : replySendButtonTitle
         configuration.baseForegroundColor = PostDetailReplySendButtonStyle.foregroundColor
         configuration.background.backgroundColor = PostDetailReplySendButtonStyle.backgroundColor
         configuration.titleTextAttributesTransformer = PostDetailReplySendButtonStyle.titleAttributesTransformer
         configuration.activityIndicatorColorTransformer = PostDetailReplySendButtonStyle.activityIndicatorColorTransformer
         inlineReplySendButton.configuration = configuration
-        inlineReplySendButton.accessibilityLabel = isSubmitting ? "正在发送评论" : "发送"
+        inlineReplySendButton.accessibilityLabel = isSubmitting ? "正在发送评论" : replySendButtonTitle
         replyTextView.isEditable = !isSubmitting
         inlineReplySendButton.isEnabled = true
         inlineReplySendButton.isUserInteractionEnabled = !isSubmitting

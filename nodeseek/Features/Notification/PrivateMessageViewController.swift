@@ -127,6 +127,10 @@ final class PrivateMessageViewController: UIViewController {
         messageTextView.onPasteImage = { [weak self] image in
             self?.uploadPastedImage(image) ?? false
         }
+        // 编辑器工具栏的"图片 → 从相册上传"走这里。
+        messageTextView.onPickImage = { [weak self] in
+            self?.presentImagePicker()
+        }
 
         markdownLabel.translatesAutoresizingMaskIntoConstraints = false
         markdownLabel.text = "Markdown"
@@ -315,7 +319,7 @@ final class PrivateMessageViewController: UIViewController {
         }
     }
 
-    private func presentImagePicker() {
+    func presentImagePicker() {
         let alert = UIAlertController(title: "发送图片", message: nil, preferredStyle: .actionSheet)
         if UIImagePickerController.isSourceTypeAvailable(.camera) {
             alert.addAction(UIAlertAction(title: "拍照", style: .default) { [weak self] _ in
