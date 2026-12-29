@@ -16,8 +16,8 @@ final class NodeSeekAccountProfileViewController: UIViewController {
     private let avatarImageView = UIImageView()
     private let avatarButton = UIButton(type: .system)
     private let bioTextField = UITextField()
-    private let signatureTextView = UITextView()
-    private let readmeTextView = UITextView()
+    private let signatureTextView = FormattingTextView()
+    private let readmeTextView = FormattingTextView()
     private let statusLabel = UILabel()
 
     private var account: AccountResponse?
@@ -95,6 +95,9 @@ final class NodeSeekAccountProfileViewController: UIViewController {
         avatarImageView.heightAnchor.constraint(equalToConstant: 88).isActive = true
 
         configureTextField(bioTextField, placeholder: "用一句话介绍自己")
+        EditorAccessory.install(on: bioTextField, draftKey: "profile-bio")
+        signatureTextView.draftKey = "profile-signature"
+        readmeTextView.draftKey = "profile-readme"
         configureTextView(signatureTextView, placeholder: "支持 Markdown，不支持图片和引用")
         configureTextView(readmeTextView, placeholder: "显示在用户主页，支持 Markdown")
         signatureTextView.heightAnchor.constraint(equalToConstant: 160).isActive = true

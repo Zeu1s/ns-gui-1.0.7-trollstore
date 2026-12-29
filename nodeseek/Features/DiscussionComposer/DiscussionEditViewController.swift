@@ -232,6 +232,8 @@ final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
         }
         updateVisibilityButtonTitle()
         titleField.text = post.title
+        EditorAccessory.install(on: titleField)
+        editorTextView.draftKey = "edit-discussion"
         loadEditorContent()
     }
 

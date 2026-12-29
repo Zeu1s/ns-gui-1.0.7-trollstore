@@ -123,6 +123,7 @@ final class PrivateMessageViewController: UIViewController {
         messageTextView.textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
         messageTextView.returnKeyType = .default
         messageTextView.delegate = self
+        messageTextView.draftKey = "pm-\(participantID)"
         messageTextView.accessibilityLabel = "私信内容"
         messageTextView.onPasteImage = { [weak self] image in
             self?.uploadPastedImage(image) ?? false

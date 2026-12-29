@@ -87,6 +87,8 @@ final class NewDiscussionViewController: UIViewController {
         view.backgroundColor = .systemBackground
         configureNavigation()
         editorTextView.draftKey = "new-discussion"
+        EditorAccessory.install(on: titleField, draftKey: "new-discussion-title")
+        EditorAccessory.install(on: voteTitleField)
         configureForm()
         updateCategoryButtonTitle()
         updateVisibilityButtonTitle()
