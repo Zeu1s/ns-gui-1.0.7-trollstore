@@ -807,7 +807,8 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         accessibilityLabel: String,
         count: Int? = nil,
         color: UIColor = UIColor.secondaryLabel.withAlphaComponent(PostDetailContentLayout.inactiveReactionAlpha),
-        customImage: UIImage? = nil
+        customImage: UIImage? = nil,
+        isSelected: Bool = false
     ) {
         let configuration = UIImage.SymbolConfiguration(
             pointSize: PostDetailContentLayout.reactionSymbolPointSize,
@@ -821,7 +822,9 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
                 .withTintColor(color, renderingMode: .alwaysOriginal)
         }
         button.setImage(image, for: .normal)
-        button.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.55)
+        // 已选（点赞/点踩/已送鸡腿）：同色系浅底+描边区分；未选恢复统一灰底。
+        button.backgroundColor = isSelected ? color.withAlphaComponent(0.16) : UIColor.secondarySystemBackground.withAlphaComponent(0.55)
+        button.borderColor = isSelected ? color.withAlphaComponent(0.45).cgColor : UIColor.separator.withAlphaComponent(0.35).cgColor
         button.style.flexShrink = 0
         button.cornerRadius = PostDetailContentLayout.reactionActionHeight / 2
         button.borderWidth = 1 / UIScreen.main.scale
@@ -878,7 +881,8 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
             customImage: NodeSeekIcon.thumbsUp.image(
                 pointSize: PostDetailContentLayout.reactionSymbolPointSize,
                 filled: isClicked
-            )
+            ),
+            isSelected: isClicked
         )
     }
 
@@ -892,7 +896,8 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
             customImage: NodeSeekIcon.thumbsDown.image(
                 pointSize: PostDetailContentLayout.reactionSymbolPointSize,
                 filled: isClicked
-            )
+            ),
+            isSelected: isClicked
         )
     }
 
@@ -906,7 +911,8 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
             customImage: ReactionIconRenderer.chickenLeg(
                 pointSize: PostDetailContentLayout.reactionSymbolPointSize,
                 isFilled: isClicked
-            )
+            ),
+            isSelected: isClicked
         )
     }
 

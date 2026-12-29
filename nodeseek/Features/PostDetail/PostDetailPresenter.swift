@@ -562,6 +562,11 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
         serverCount ?? max(1, (current ?? 0) + 1)
     }
 
+    /// 成功回调时 current 已含乐观 +1，服务器没给精确值就保留乐观值，不能再 +1。
+    private func reactionConfirmedCount(current: Int?, serverCount: Int?) -> Int {
+        serverCount ?? max(1, current ?? 1)
+    }
+
     /// 乐观更新：点击后立即把点击态与本地估算计数上屏（不含 toast），
     /// 成功时被服务器精确值覆盖，失败时按 kind 回滚。
     private func applyPostReactionOptimistic(kind: ReactionKind) {
@@ -674,19 +679,19 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
             case .like:
                 currentCount = currentDetail.likeCount
                 nextDetail = currentDetail.updatingPostLikeState(
-                    count: reactionNextCount(current: currentCount, serverCount: response.current),
+                    count: reactionConfirmedCount(current: currentCount, serverCount: response.current),
                     isClicked: true
                 )
             case .chickenLeg:
                 currentCount = currentDetail.chickenLegCount
                 nextDetail = currentDetail.updatingPostChickenLegState(
-                    count: reactionNextCount(current: currentCount, serverCount: response.current),
+                    count: reactionConfirmedCount(current: currentCount, serverCount: response.current),
                     isClicked: true
                 )
             case .oppose:
                 currentCount = currentDetail.opposeCount
                 nextDetail = currentDetail.updatingPostOpposeState(
-                    count: reactionNextCount(current: currentCount, serverCount: response.current),
+                    count: reactionConfirmedCount(current: currentCount, serverCount: response.current),
                     isClicked: true
                 )
             }
@@ -709,7 +714,7 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
             switch kind {
             case .like:
                 currentCount = comment.likeCount
-                nextCount = reactionNextCount(current: currentCount, serverCount: response.current)
+                nextCount = reactionConfirmedCount(current: currentCount, serverCount: response.current)
                 nextDetail = currentDetail.updatingCommentLikeState(
                     commentID: commentID,
                     count: nextCount,
@@ -718,7 +723,7 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
                 view?.updateCommentLike(commentID: commentID, count: nextCount, isClicked: true)
             case .chickenLeg:
                 currentCount = comment.chickenLegCount
-                nextCount = reactionNextCount(current: currentCount, serverCount: response.current)
+                nextCount = reactionConfirmedCount(current: currentCount, serverCount: response.current)
                 nextDetail = currentDetail.updatingCommentChickenLegState(
                     commentID: commentID,
                     count: nextCount,
@@ -727,7 +732,7 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
                 view?.updateCommentChickenLeg(commentID: commentID, count: nextCount, isClicked: true)
             case .oppose:
                 currentCount = comment.opposeCount
-                nextCount = reactionNextCount(current: currentCount, serverCount: response.current)
+                nextCount = reactionConfirmedCount(current: currentCount, serverCount: response.current)
                 nextDetail = currentDetail.updatingCommentOpposeState(
                     commentID: commentID,
                     count: nextCount,
