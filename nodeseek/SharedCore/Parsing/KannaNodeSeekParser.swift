@@ -509,7 +509,7 @@ struct KannaNodeSeekParser: NodeSeekParser {
             ?? reactionConfiguration?.opposeCount
         let bodyFavoriteCount = bodyItem.flatMap { parseReactionCount(in: $0, kind: .favorite) }
             ?? reactionConfiguration?.collectionCount
-        let authorBadgeTexts = bodyItem.map { parseAuthorBadgeTexts(in: $0) } ?? []
+        let authorBadges = bodyItem.map { parseAuthorBadges(in: $0) } ?? []
         let isFavoriteCollected = bodyItem.map {
             hasRenderedReactionMenu(in: $0)
                 ? parseReactionClicked(in: $0, kind: .favorite)
@@ -523,7 +523,7 @@ struct KannaNodeSeekParser: NodeSeekParser {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,
@@ -787,7 +787,7 @@ struct KannaNodeSeekParser: NodeSeekParser {
             isPoster: item.at_xpath(XPathRules.contentPosterBadge) != nil,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: parseAuthorBadgeTexts(in: item),
+            authorBadges: parseAuthorBadges(in: item),
             floorText: firstText(in: item, xpaths: [XPathRules.contentFloor]),
             createdAtText: firstText(in: item, xpaths: [XPathRules.contentCreatedAt]),
             createdAtTitleText: firstAttribute(
@@ -814,17 +814,25 @@ struct KannaNodeSeekParser: NodeSeekParser {
         )
     }
 
-    private func parseAuthorBadgeTexts(in item: Kanna.XMLElement) -> [String] {
+    /// 详情主楼/评论的作者头衔：文字与原始 class 一起存，配色靠 class 还原站点 CSS。
+    /// 「楼主」（is-poster）不再过滤，与其它头衔同列显示；列表行走 parsePostListAuthorBadgeTexts，不受影响。
+    private func parseAuthorBadges(in item: Kanna.XMLElement) -> [AuthorBadge] {
         var seen = Set<String>()
         return item.xpath(XPathRules.contentAuthorBadges).compactMap { node in
             guard node.at_xpath("ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' hot-badge ')]") == nil else {
                 return nil
             }
-            let value = node.text?.normalizedNonEmpty
-            guard let value, value != "楼主", seen.insert(value).inserted else {
+            guard let text = node.text?.normalizedNonEmpty else {
                 return nil
             }
-            return value
+            // 归一化空白，保证同一徽章的 className 稳定可比对。
+            let className = (node["class"] ?? "")
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+            guard seen.insert(text + "\u{1}" + className).inserted else {
+                return nil
+            }
+            return AuthorBadge(text: text, className: className)
         }
     }
 

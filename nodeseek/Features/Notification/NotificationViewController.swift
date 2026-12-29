@@ -102,11 +102,24 @@ final class NotificationViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        // 进消息页先强制对账再谈刷新：把当前三列表同步进缓存后按本地
+        // 推算发布，三列表已读时底栏与图标角标立即归零，不等服务器计数
+        // 回包（它可能长期挂假未读）。首次出现时账号可能还没取到，
+        // 对账会按无账号归零，列表落地后再由加载路径重新发布真未读。
+        forceReconcileBadgeOnAppear()
         guard hasAppeared else {
             hasAppeared = true
             return
         }
         NodeSeekNotificationPrefetcher.shared.refreshNow()
+    }
+
+    private func forceReconcileBadgeOnAppear() {
+        if currentUserID == nil {
+            currentUserID = CurrentAccountStore.shared.syncCachedUserID()
+        }
+        cacheCurrentNotificationData()
+        publishBadgeReadyUnreadCount()
     }
 
     @objc private func userInfoDidUpdate(_ notification: Notification) {
@@ -292,11 +305,12 @@ final class NotificationViewController: UIViewController {
         do {
             AppLog.info(.account, "通知计数拉取来源=消息页")
             let loadedUnreadCount = try await client.loadUnreadCount()
-            unreadCount = reconciledUnreadCount(from: loadedUnreadCount)
+            // 服务器计数只作刷新信号登记，返回与发布的一律是本地推算。
             unreadCount = NodeSeekNotificationMemoryCache.shared.store(
-                unreadCount: unreadCount,
-                ownerID: currentUserID
-            ) ?? unreadCount
+                unreadCount: loadedUnreadCount,
+                ownerID: currentUserID,
+                isServerSignal: true
+            ) ?? reconciledUnreadCount(from: loadedUnreadCount)
             updateSegmentTitles()
             updateMarkAllButton()
             if publishUpdate {
@@ -400,7 +414,8 @@ final class NotificationViewController: UIViewController {
             NodeSeekNotificationMemoryCache.shared.store(
                 records: mergedRecords,
                 for: tab,
-                ownerID: currentUserID
+                ownerID: currentUserID,
+                marksAsFreshlyLoaded: true
             )
         case .messages(let records):
             let mergedRecords = mergeMessageRecords(records, preserving: messageRecords)
@@ -408,7 +423,8 @@ final class NotificationViewController: UIViewController {
             messageRecords = mergedRecords
             NodeSeekNotificationMemoryCache.shared.store(
                 messageRecords: mergedRecords,
-                ownerID: currentUserID
+                ownerID: currentUserID,
+                marksAsFreshlyLoaded: true
             )
         }
 
@@ -506,13 +522,11 @@ final class NotificationViewController: UIViewController {
             self.messageRecords = messageRecords
             loadedTabs.insert(.message)
         }
-        if let unreadCount = snapshot.unreadCount {
-            self.unreadCount = unreadCount
-        }
         hasCompletedInitialAtMeLoad = loadedTabs.contains(.atMe)
 
-        updateSegmentTitles()
-        updateMarkAllButton()
+        // 快照里的计数与旧未读都不直接上角标：按本地推算对账，
+        // 本进程还没落地的页按 0，等网络列表回来再发布。
+        reconcileUnreadCountUsingLoadedRecords()
         guard loadedTabs.contains(selectedTab) else { return }
         displayMode = .content
         applyDisplayState()
@@ -682,22 +696,26 @@ final class NotificationViewController: UIViewController {
         }
     }
 
-    /// 未读数修正只保留内存缓存那一处实现（`badgeReadyUnreadCount`，取小语义）。
-    ///
-    /// 这里原先另写了一份"用本地列表覆盖服务器值"的版本，规则和缓存层不一致：
-    /// 同一个数先被覆盖、又被取小处理两次，本地记录一旦比服务器新（例如某页未拉全、
-    /// 或本地已读账本还没并进来）就会把服务器的小数字抬上去，亮出假角标。
-    /// 缓存层在 `cacheCurrentNotificationData()` 里始终持有最新的三份列表，
-    /// 是唯一可信的本地来源。
+    /// 角标只认本地三列表推算，唯一实现在内存缓存的 `badgeReadyUnreadCount`；
+    /// 入参（服务器计数或旧缓存值）不参与计算。缓存层经
+    /// `cacheCurrentNotificationData()` 始终持有最新的三份列表。
     private func reconciledUnreadCount(from remoteCount: NodeSeekNotificationUnreadCount) -> NodeSeekNotificationUnreadCount {
         NodeSeekNotificationMemoryCache.shared.badgeReadyUnreadCount(remoteCount, ownerID: currentUserID)
+    }
+
+    /// 发布角标的统一出口：先按本地推算重算，再同步分段标题与底栏/图标。
+    /// 所有已读动作与对账都走这里，不直接广播手里的旧计数。
+    private func publishBadgeReadyUnreadCount() {
+        unreadCount = reconciledUnreadCount(from: unreadCount)
+        updateSegmentTitles()
+        updateMarkAllButton()
+        NodeSeekNotificationUnreadCountEvent.post(unreadCount)
     }
 
     private func reconcileUnreadCountUsingLoadedRecords() {
         unreadCount = reconciledUnreadCount(from: unreadCount)
         cacheCurrentNotificationData()
-        updateSegmentTitles()
-        updateMarkAllButton()
+        publishBadgeReadyUnreadCount()
     }
 
     private func newlyArrivedIDs(
@@ -1158,7 +1176,7 @@ final class NotificationViewController: UIViewController {
 
         // 递减量必须取这些记录各自真实的未读数之和，而不是"标记了几条"。
         // 一个私信会话可能带 4 条未读，按条数减 1 会让本地计数与列表状态脱节，
-        // 下一轮取小修正又会把服务器那个偏大的数字放回来，角标就对不上了。
+        // 本地推算会与列表状态脱节，角标就对不上了。
         var ids: [Int] = []
         var consumedUnreadCount = 0
         switch tab {
@@ -1192,9 +1210,10 @@ final class NotificationViewController: UIViewController {
         updateSegmentTitles()
         updateMarkAllButton()
         tableView.reloadData()
-        // 底栏角标此前只能等下一次 60 秒定时器或服务器回包，用户已经读完
-        // 还一直亮着。本地计数刚改完、且已同步写进内存缓存，立刻广播一次。
-        NodeSeekNotificationUnreadCountEvent.post(unreadCount)
+        // 底栏角标此前只能等下一次定时器或服务器回包，用户已经读完
+        // 还一直亮着。本地列表刚改完、且已同步写进内存缓存，立刻按
+        // 本地推算广播一次。
+        publishBadgeReadyUnreadCount()
 
         Task { [weak self, ids, tab] in
             guard let self else { return }
@@ -1261,6 +1280,8 @@ final class NotificationViewController: UIViewController {
                 updateSegmentTitles()
                 updateMarkAllButton()
                 tableView.reloadData()
+                // 回滚后按恢复的列表重新发布，角标回到回滚前状态。
+                publishBadgeReadyUnreadCount()
                 showErrorMessage(error.localizedDescription)
             }
         }
@@ -1302,6 +1323,8 @@ final class NotificationViewController: UIViewController {
         updateSegmentTitles()
         updateMarkAllButton()
         tableView.reloadData()
+        // 不等服务器计数回包：三列表已全读，角标立即归零。
+        publishBadgeReadyUnreadCount()
     }
 
     private func markRead(
@@ -1327,6 +1350,7 @@ final class NotificationViewController: UIViewController {
                     if selectedTab == tab {
                         tableView.reloadData()
                     }
+                    publishBadgeReadyUnreadCount()
                 } else {
                     loadUnreadCount()
                 }
@@ -1374,6 +1398,7 @@ final class NotificationViewController: UIViewController {
         if selectedTab == tab {
             tableView.reloadData()
         }
+        publishBadgeReadyUnreadCount()
         return true
     }
 

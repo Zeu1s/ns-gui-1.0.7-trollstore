@@ -179,6 +179,10 @@ final class NewDiscussionViewController: UIViewController {
         editorTextView.onPickImage = { [weak self] in
             self?.pickImageForDiscussion()
         }
+        // 粘贴图片与回帖一致：转 JPEG 后走同一条 NodeImage 上传链路插 Markdown。
+        editorTextView.onPasteImage = { [weak self] image in
+            self?.uploadPastedImage(image) ?? false
+        }
 
         configureVoteSection()
 
@@ -700,6 +704,24 @@ final class NewDiscussionViewController: UIViewController {
         let picker = PHPickerViewController(configuration: configuration)
         picker.delegate = self
         present(picker, animated: true)
+    }
+
+    /// 由输入框的粘贴操作触发；未授权时保留默认粘贴行为并提示用户（与回帖一致）。
+    private func uploadPastedImage(_ image: UIImage) -> Bool {
+        guard nodeImageAPIKeyStore.apiKey()?.isEmpty == false else {
+            presentError("请先完成 NodeImage 授权。")
+            return false
+        }
+        guard let data = image.jpegData(compressionQuality: 0.9) else {
+            presentError("图片编码失败。")
+            return false
+        }
+        uploadImage(
+            data: data,
+            fileName: "nodeseek-paste-\(Int(Date().timeIntervalSince1970)).jpg",
+            mimeType: "image/jpeg"
+        )
+        return true
     }
 
     private func uploadImage(data: Data, fileName: String, mimeType: String) {

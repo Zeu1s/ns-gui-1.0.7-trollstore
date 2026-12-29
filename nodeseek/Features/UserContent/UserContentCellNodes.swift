@@ -159,6 +159,28 @@ class UserContentPostCardCellNode: ASCellNode {
 
 final class UserDiscussionCellNode: ASCellNode {
     private let titleNode = ASTextNode()
+    /// 头像位常显（没补到时灰色占位），与列表行一致，补到前后不跳版。
+    private weak var avatarImageView: UIImageView?
+    private var hasRequestedAvatar = false
+    private let avatarURL: URL?
+    private let postID: String
+    private lazy var avatarNode: ASDisplayNode = {
+        let node = ASDisplayNode(viewBlock: { [weak self] in
+            let imageView = UIImageView()
+            imageView.contentMode = .scaleAspectFill
+            imageView.layer.cornerRadius = PostListCellStyle.Avatar.cornerRadius
+            imageView.layer.masksToBounds = true
+            imageView.backgroundColor = .systemGray5
+            self?.avatarImageView = imageView
+            return imageView
+        })
+        node.style.preferredSize = CGSize(
+            width: PostListCellStyle.Avatar.size,
+            height: PostListCellStyle.Avatar.size
+        )
+        node.style.flexShrink = 0
+        return node
+    }()
 
     private let authorNode = ASTextNode()
     private let levelDaysBadgeNode = ASButtonNode()
@@ -173,8 +195,12 @@ final class UserDiscussionCellNode: ASCellNode {
     init(
         record: UserDiscussionRecord,
         post: PostSummary,
+        viewCount: Int?,
+        replyCount: Int?,
         onOpenPost: @escaping () -> Void
     ) {
+        self.avatarURL = post.avatarURL
+        self.postID = post.id
         self.onOpenPost = onOpenPost
         self.authorProfileURL = post.authorProfileURL
         self.fallbackBadgeText = Self.levelDaysText(for: record)
@@ -194,7 +220,13 @@ final class UserDiscussionCellNode: ASCellNode {
         backgroundColor = isPrivatePost ? PrivatePostRowStyle.rowBackgroundColor : .clear
 
         let authorName = post.authorName.isEmpty ? (record.authorName ?? "未知用户") : post.authorName
+        authorNode.maximumNumberOfLines = 1
+        authorNode.truncationMode = .byTruncatingTail
         authorNode.attributedText = Self.authorText(authorName)
+        for node in [statisticsNode, lastReplyNode, nodeNameNode] {
+            node.maximumNumberOfLines = 1
+            node.truncationMode = .byTruncatingTail
+        }
 
         let badgeText = NodeSeekUserInfoStore.shared.badgeText(for: post.authorProfileURL)
             ?? Self.levelDaysText(for: record)
@@ -209,8 +241,9 @@ final class UserDiscussionCellNode: ASCellNode {
         levelDaysBadgeNode.isHidden = badgeText == nil
         levelDaysBadgeNode.accessibilityLabel = badgeText
 
+        // 未补到的计数显示「–」，不拿假 0 冒充。
         statisticsNode.attributedText = UserContentText.metadata(
-            "浏览 \(record.viewCount ?? post.viewCount)  ·  评论 \(record.replyCount ?? post.replyCount)"
+            "浏览 \(viewCount.map { "\($0)" } ?? "–") · 评论 \(replyCount.map { "\($0)" } ?? "–")"
         )
 
         let resolvedLastReply = post.lastActivityText?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -242,6 +275,7 @@ final class UserDiscussionCellNode: ASCellNode {
         let rowTapGestureRecognizer = UITapGestureRecognizer(target: self, action: #selector(openPostTapped))
         rowTapGestureRecognizer.cancelsTouchesInView = true
         view.addGestureRecognizer(rowTapGestureRecognizer)
+        requestAvatarIfNeeded()
         NodeSeekUserInfoStore.shared.requestBadge(for: authorProfileURL)
         userInfoObserver = NotificationCenter.default.addObserver(
             forName: NodeSeekUserInfoStore.didUpdateNotification,
@@ -252,10 +286,32 @@ final class UserDiscussionCellNode: ASCellNode {
         }
     }
 
+    override func didEnterDisplayState() {
+        super.didEnterDisplayState()
+        requestAvatarIfNeeded()
+        NodeSeekUserInfoStore.shared.requestBadge(for: authorProfileURL)
+    }
+
+    override func didExitDisplayState() {
+        super.didExitDisplayState()
+        if let avatarImageView {
+            AvatarImageLoader.shared.cancel(on: avatarImageView)
+        }
+        hasRequestedAvatar = false
+    }
+
     deinit {
         if let userInfoObserver {
             NotificationCenter.default.removeObserver(userInfoObserver)
         }
+    }
+
+    private func requestAvatarIfNeeded() {
+        guard avatarURL != nil, !hasRequestedAvatar, let avatarImageView else { return }
+        hasRequestedAvatar = true
+        ImageLoad.url(avatarURL)
+            .toAvatar(requestID: postID)
+            .into(avatarImageView)
     }
 
     private func refreshLevelDaysBadge() {
@@ -294,9 +350,16 @@ final class UserDiscussionCellNode: ASCellNode {
         let stack = ASStackLayoutSpec.vertical()
         stack.spacing = 5
         stack.children = [titleRow, authorRow, lastReplyNode, nodeNameNode]
+        stack.style.flexGrow = 1
+        stack.style.flexShrink = 1
+
+        let contentStack = ASStackLayoutSpec.horizontal()
+        contentStack.spacing = PostListCellStyle.Layout.horizontalSpacing
+        contentStack.alignItems = .start
+        contentStack.children = [avatarNode, stack]
         return ASInsetLayoutSpec(
             insets: UIEdgeInsets(top: 11, left: 14, bottom: 11, right: 14),
-            child: stack
+            child: contentStack
         )
     }
 
@@ -363,8 +426,7 @@ final class UserCommentCellNode: ASCellNode {
         automaticallyManagesSubnodes = true
         selectionStyle = .none
         backgroundColor = .clear
-        let symbolConfiguration = UIImage.SymbolConfiguration(pointSize: 19, weight: .medium)
-        iconNode.image = UIImage(systemName: "text.bubble", withConfiguration: symbolConfiguration)?
+        iconNode.image = NodeSeekIcon.comments.image(pointSize: 19)?
             .withTintColor(.systemOrange, renderingMode: .alwaysOriginal)
         iconNode.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.12)
         iconNode.cornerRadius = PostListCellStyle.Avatar.cornerRadius

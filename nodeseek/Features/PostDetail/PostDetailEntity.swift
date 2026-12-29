@@ -34,7 +34,9 @@ struct PostDetailHeaderContent: Equatable {
     let authorName: String
     let avatarURL: URL?
     let authorProfileURL: URL?
-    let authorBadgeTexts: [String]
+    let authorBadges: [AuthorBadge]
+    /// 兼容旧调用点的纯文字视图。
+    var authorBadgeTexts: [String] { authorBadges.map(\.text) }
     let metadataText: String?
     let contentHTML: String
     let signatureHTML: String?
@@ -55,7 +57,7 @@ struct PostDetailHeaderContent: Equatable {
         authorName: String,
         avatarURL: URL?,
         authorProfileURL: URL? = nil,
-        authorBadgeTexts: [String] = [],
+        authorBadges: [AuthorBadge] = [],
         metadataText: String?,
         contentHTML: String = "",
         signatureHTML: String? = nil,
@@ -77,7 +79,7 @@ struct PostDetailHeaderContent: Equatable {
         self.authorName = authorName
         self.avatarURL = avatarURL
         self.authorProfileURL = authorProfileURL
-        self.authorBadgeTexts = authorBadgeTexts
+        self.authorBadges = authorBadges
         self.metadataText = metadataText
         self.contentHTML = contentHTML
         self.signatureHTML = signatureHTML
@@ -118,7 +120,7 @@ struct PostDetailHeaderContent: Equatable {
             authorName: detail.authorName,
             avatarURL: detail.avatarURL,
             authorProfileURL: detail.authorProfileURL,
-            authorBadgeTexts: detail.authorBadgeTexts,
+            authorBadges: detail.authorBadges,
             metadataText: detail.metadataText,
             contentHTML: detail.contentHTML,
             signatureHTML: detail.signatureHTML,
@@ -143,7 +145,7 @@ struct PostDetailHeaderContent: Equatable {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,
@@ -168,7 +170,7 @@ struct PostDetailHeaderContent: Equatable {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,
@@ -193,7 +195,7 @@ struct PostDetailHeaderContent: Equatable {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,
@@ -218,7 +220,7 @@ struct PostDetailHeaderContent: Equatable {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,
@@ -243,7 +245,7 @@ struct PostDetailHeaderContent: Equatable {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,

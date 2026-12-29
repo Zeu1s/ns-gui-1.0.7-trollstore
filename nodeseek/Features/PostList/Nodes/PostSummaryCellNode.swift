@@ -25,12 +25,12 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
     private let post: PostSummary
     private let isVisited: Bool
     private let isSpecialFollow: Bool
+    /// 浏览/评论数是否已经补到。收藏、历史等接口只回 id/title 时计数是假 0，
+    /// 未补到就显示「–」，不拿 0 冒充真实数据。
+    private let viewCountIsKnown: Bool
+    private let replyCountIsKnown: Bool
     private let avatarLoader = AvatarImageLoader.shared
     private var hasRequestedAvatar = false
-    private var hasDisplayableAuthor: Bool {
-        AuthorDisplayPolicy.isDisplayable(post.authorName)
-    }
-
     private lazy var avatarNode: ASDisplayNode = {
         let node = ASDisplayNode(viewBlock: { [weak self] in
             let imageView = UIImageView()
@@ -50,27 +50,60 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
 
     private let titleNode = ASTextNode()
     private let metadataNode = ASTextNode()
+    /// 有徽章时元数据拆成作者名 + 独立徽章 + 计数三段：徽章不收缩，
+    /// 行宽不够先截作者名，徽章不再被单行文本尾截断吃掉。
+    private let authorNode = ASTextNode()
+    private let metricsNode = ASTextNode()
+    private var badgeNodes: [ASButtonNode] = []
     private let nodeNameNode = ASTextNode()
     private weak var avatarImageView: UIImageView?
     private let themeTraitObserver = ThemeTraitObserver()
     private var userInfoObserver: NSObjectProtocol?
 
-    convenience init(post: PostSummary) {
-        self.init(post: post, isVisited: false)
+    convenience init(
+        post: PostSummary,
+        viewCountIsKnown: Bool = true,
+        replyCountIsKnown: Bool = true
+    ) {
+        self.init(
+            post: post,
+            isVisited: false,
+            viewCountIsKnown: viewCountIsKnown,
+            replyCountIsKnown: replyCountIsKnown
+        )
     }
 
     convenience init(item: PostListItem) {
-        self.init(post: item.post, isVisited: item.isVisited)
+        self.init(
+            post: item.post,
+            isVisited: item.isVisited,
+            viewCountIsKnown: item.viewCountIsKnown,
+            replyCountIsKnown: item.replyCountIsKnown
+        )
     }
 
     convenience init(item: PostListItem, isSpecialFollow: Bool) {
-        self.init(post: item.post, isVisited: item.isVisited, isSpecialFollow: isSpecialFollow)
+        self.init(
+            post: item.post,
+            isVisited: item.isVisited,
+            isSpecialFollow: isSpecialFollow,
+            viewCountIsKnown: item.viewCountIsKnown,
+            replyCountIsKnown: item.replyCountIsKnown
+        )
     }
 
-    init(post: PostSummary, isVisited: Bool, isSpecialFollow: Bool = false) {
+    init(
+        post: PostSummary,
+        isVisited: Bool,
+        isSpecialFollow: Bool = false,
+        viewCountIsKnown: Bool = true,
+        replyCountIsKnown: Bool = true
+    ) {
         self.post = post
         self.isVisited = isVisited
         self.isSpecialFollow = isSpecialFollow
+        self.viewCountIsKnown = viewCountIsKnown
+        self.replyCountIsKnown = replyCountIsKnown
         super.init()
         automaticallyManagesSubnodes = true
         selectionStyle = .none
@@ -158,13 +191,25 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
     override func layoutSpecThatFits(_ constrainedSize: ASSizeRange) -> ASLayoutSpec {
         titleNode.style.flexShrink = 1
         metadataNode.style.flexShrink = 1
+        authorNode.style.flexShrink = 1
+        metricsNode.style.flexShrink = 1
+        badgeNodes.forEach { $0.style.flexShrink = 0 }
         nodeNameNode.style.flexShrink = 0
 
         let metadataRow = ASStackLayoutSpec.horizontal()
         metadataRow.alignItems = .center
         let spacer = ASLayoutSpec()
         spacer.style.flexGrow = 1
-        metadataRow.children = [metadataNode, spacer, nodeNameNode]
+        if badgeNodes.isEmpty {
+            // 无徽章保持原来的单行元数据布局，一字不挪。
+            metadataRow.children = [metadataNode, spacer, nodeNameNode]
+        } else {
+            metadataRow.spacing = AppDisplayScaleSettings.scaled(4)
+            var metadataChildren: [ASLayoutElement] = [authorNode]
+            metadataChildren.append(contentsOf: badgeNodes)
+            metadataChildren.append(contentsOf: [metricsNode, spacer, nodeNameNode])
+            metadataRow.children = metadataChildren
+        }
 
         let textStack = ASStackLayoutSpec.vertical()
         textStack.spacing = Layout.verticalSpacing
@@ -175,7 +220,9 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
         let contentStack = ASStackLayoutSpec.horizontal()
         contentStack.spacing = PostListCellStyle.Layout.horizontalSpacing
         contentStack.alignItems = .start
-        contentStack.children = hasDisplayableAuthor ? [avatarNode, textStack] : [textStack]
+        // 头像位常显（没补到时是灰色占位）：收藏/历史行作者、头像逐帖补抓，
+        // 补到前后行高与缩进不变，不跳版。
+        contentStack.children = [avatarNode, textStack]
 
         return ASInsetLayoutSpec(insets: Layout.contentInset, child: contentStack)
     }
@@ -199,8 +246,27 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
         metadataNode.attributedText = Self.metadataAttributedText(
             for: post,
             specialFollowRules: specialFollowRules,
-            userInfoBadgeText: NodeSeekUserInfoStore.shared.badgeText(for: post.authorProfileURL)
+            viewCountIsKnown: viewCountIsKnown,
+            replyCountIsKnown: replyCountIsKnown
         )
+
+        authorNode.maximumNumberOfLines = 1
+        authorNode.truncationMode = .byTruncatingTail
+        authorNode.attributedText = Self.authorAttributedText(
+            for: post,
+            specialFollowRules: specialFollowRules
+        )
+        metricsNode.maximumNumberOfLines = 1
+        metricsNode.truncationMode = .byTruncatingTail
+        metricsNode.attributedText = Self.metricsAttributedText(
+            for: post,
+            viewCountIsKnown: viewCountIsKnown,
+            replyCountIsKnown: replyCountIsKnown
+        )
+        badgeNodes = Self.badgeTexts(
+            for: post,
+            userInfoBadgeText: NodeSeekUserInfoStore.shared.badgeText(for: post.authorProfileURL)
+        ).map(Self.makeBadgeNode(text:))
 
         let nodeName = post.nodeName?.trimmingCharacters(in: .whitespacesAndNewlines)
         nodeNameNode.attributedText = (nodeName?.isEmpty == false)
@@ -223,7 +289,7 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
     }
 
     private func requestAvatarIfNeeded() {
-        guard hasDisplayableAuthor else { return }
+        guard post.avatarURL != nil else { return }
         guard !hasRequestedAvatar else { return }
         guard let avatarImageView else { return }
         hasRequestedAvatar = true
@@ -237,64 +303,139 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
         avatarLoader.cancel(on: avatarImageView)
     }
 
-    static func metadataAttributedText(
+    /// 徽章文字清单：作者自带徽章（最多 3 个）+ 等级天数徽章。
+    /// 作者名不可显示时不挂徽章，与旧行为一致。
+    static func badgeTexts(for post: PostSummary, userInfoBadgeText: String?) -> [String] {
+        guard AuthorDisplayPolicy.displayName(from: post.authorName) != nil else { return [] }
+        var texts = post.authorBadgeTexts.prefix(3).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { $0.isEmpty == false }
+        if let userInfoBadgeText {
+            let trimmed = userInfoBadgeText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty == false {
+                texts.append(trimmed)
+            }
+        }
+        return texts
+    }
+
+    /// 独立徽章控件，样式与主题帖页 levelDaysBadgeNode 对齐：
+    /// commentBadgeFont、白字、内边距 2/5、圆角 4，底色按徽章类型
+    /// （等级徽章 systemGreen，与详情页一致；均为系统动态色，暗黑模式自动适配）。
+    private static func makeBadgeNode(text: String) -> ASButtonNode {
+        let node = ASButtonNode()
+        node.setAttributedTitle(
+            NSAttributedString(
+                string: text,
+                attributes: [
+                    .font: AppTypography.commentBadgeFont(),
+                    .foregroundColor: UIColor.white
+                ]
+            ),
+            for: .normal
+        )
+        node.contentEdgeInsets = UIEdgeInsets(
+            top: AppDisplayScaleSettings.scaled(2),
+            left: AppDisplayScaleSettings.scaled(5),
+            bottom: AppDisplayScaleSettings.scaled(2),
+            right: AppDisplayScaleSettings.scaled(5)
+        )
+        node.cornerRadius = AppDisplayScaleSettings.scaled(4)
+        node.backgroundColor = PostListAuthorBadgeStyle.backgroundColor(for: text)
+        node.borderWidth = 0
+        node.isUserInteractionEnabled = false
+        node.accessibilityLabel = text
+        node.style.flexShrink = 0
+        return node
+    }
+
+    static func authorAttributedText(
         for post: PostSummary,
-        specialFollowRules: [SpecialFollowKeywordRule] = [],
-        userInfoBadgeText: String? = nil
+        specialFollowRules: [SpecialFollowKeywordRule] = []
+    ) -> NSAttributedString? {
+        guard let authorName = AuthorDisplayPolicy.displayName(from: post.authorName) else {
+            return nil
+        }
+        return SpecialFollowKeywordHighlighter.attributedText(
+            string: authorName,
+            baseAttributes: [
+                .font: PostListCellStyle.Typography.metadataFont,
+                .foregroundColor: UIColor.secondaryLabel
+            ],
+            rules: specialFollowRules
+        )
+    }
+
+    /// 计数与时间段：未补到的计数显示「–」，不显示假 0。
+    static func metricsAttributedText(
+        for post: PostSummary,
+        viewCountIsKnown: Bool = true,
+        replyCountIsKnown: Bool = true
     ) -> NSAttributedString {
         let font = PostListCellStyle.Typography.metadataFont
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: UIColor.secondaryLabel
         ]
-        let metadata = NSMutableAttributedString()
+        let metrics = NSMutableAttributedString()
 
         func appendSeparatorIfNeeded() {
-            guard metadata.length > 0 else { return }
-            metadata.append(NSAttributedString(string: "  ", attributes: attributes))
-        }
-
-        if let authorName = AuthorDisplayPolicy.displayName(from: post.authorName) {
-            appendSeparatorIfNeeded()
-            metadata.append(SpecialFollowKeywordHighlighter.attributedText(
-                string: authorName,
-                baseAttributes: attributes,
-                rules: specialFollowRules
-            ))
-            for badgeText in post.authorBadgeTexts.prefix(3) {
-                metadata.append(authorBadgeAttributedText(badgeText))
-            }
-            if let userInfoBadgeText, userInfoBadgeText.isEmpty == false {
-                metadata.append(authorBadgeAttributedText(userInfoBadgeText))
-            }
+            guard metrics.length > 0 else { return }
+            metrics.append(NSAttributedString(string: "  ", attributes: attributes))
         }
 
         appendSeparatorIfNeeded()
-        metadata.append(metricAttributedText(
-            systemName: "eye",
-            value: post.viewCount,
+        metrics.append(metricAttributedText(
+            icon: .eyes,
+            value: viewCountIsKnown ? post.viewCount : nil,
             font: font,
             attributes: attributes
         ))
 
         appendSeparatorIfNeeded()
-        metadata.append(metricAttributedText(
-            systemName: "bubble.left",
-            value: post.replyCount,
+        metrics.append(metricAttributedText(
+            icon: .comments,
+            value: replyCountIsKnown ? post.replyCount : nil,
             font: font,
             attributes: attributes
         ))
 
         if let createdAt = post.createdAtText.flatMap(Self.formattedCreatedTime) {
             appendSeparatorIfNeeded()
-            metadata.append(NSAttributedString(string: createdAt, attributes: attributes))
+            metrics.append(NSAttributedString(string: createdAt, attributes: attributes))
         }
 
         if let lastActivity = lastActivityText(for: post) {
             appendSeparatorIfNeeded()
-            metadata.append(NSAttributedString(string: lastActivity, attributes: attributes))
+            metrics.append(NSAttributedString(string: lastActivity, attributes: attributes))
         }
 
+        return metrics
+    }
+
+    /// 无徽章时的单行元数据（作者 + 计数时间）。徽章已是独立控件，不再拼进文字。
+    static func metadataAttributedText(
+        for post: PostSummary,
+        specialFollowRules: [SpecialFollowKeywordRule] = [],
+        viewCountIsKnown: Bool = true,
+        replyCountIsKnown: Bool = true
+    ) -> NSAttributedString {
+        let metadata = NSMutableAttributedString()
+        if let author = authorAttributedText(for: post, specialFollowRules: specialFollowRules) {
+            metadata.append(author)
+            metadata.append(NSAttributedString(
+                string: "  ",
+                attributes: [
+                    .font: PostListCellStyle.Typography.metadataFont,
+                    .foregroundColor: UIColor.secondaryLabel
+                ]
+            ))
+        }
+        metadata.append(metricsAttributedText(
+            for: post,
+            viewCountIsKnown: viewCountIsKnown,
+            replyCountIsKnown: replyCountIsKnown
+        ))
         return metadata
     }
 
@@ -307,20 +448,6 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
         guard timeParts.count >= 2 else { return nil }
         guard let month = Int(dateParts[1]), let day = Int(dateParts[2]) else { return nil }
         return "\(month)-\(day) \(timeParts[0]):\(timeParts[1])"
-    }
-
-    private static func authorBadgeAttributedText(_ rawText: String) -> NSAttributedString {
-        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.isEmpty == false else { return NSAttributedString() }
-        return NSAttributedString(
-            string: " \(text) ",
-            attributes: [
-                .font: AppTypography.font(basePointSize: 10, weight: .semibold),
-                .foregroundColor: UIColor.white,
-                .backgroundColor: PostListAuthorBadgeStyle.backgroundColor(for: text),
-                .baselineOffset: 1
-            ]
-        )
     }
 
     static func titleAttributedText(
@@ -427,26 +554,24 @@ final class PostSummaryCellNode: ASCellNode, ThemeRefreshableNode {
     }
 
     private static func metricAttributedText(
-        systemName: String,
-        value: Int,
+        icon: NodeSeekIcon,
+        value: Int?,
         font: UIFont,
         attributes: [NSAttributedString.Key: Any]
     ) -> NSAttributedString {
         let text = NSMutableAttributedString()
-        let configuration = UIImage.SymbolConfiguration(font: font, scale: .small)
-
-        if UIImage(systemName: systemName, withConfiguration: configuration) != nil {
-            appendSymbol(
-                systemName,
-                tintColor: .secondaryLabel,
-                font: font,
-                configuration: configuration,
-                to: text
-            )
+        if let image = icon.image(pointSize: font.pointSize) {
+            let attachment = NSTextAttachment()
+            attachment.image = image.withTintColor(.secondaryLabel, renderingMode: .alwaysTemplate)
+            attachment.bounds = CGRect(x: 0, y: -2, width: font.pointSize, height: font.pointSize)
+            text.append(NSAttributedString(attachment: attachment))
             text.append(NSAttributedString(string: " ", attributes: attributes))
         }
 
-        text.append(NSAttributedString(string: "\(value)", attributes: attributes))
+        text.append(NSAttributedString(
+            string: value.map { "\($0)" } ?? "–",
+            attributes: attributes
+        ))
         return text
     }
 

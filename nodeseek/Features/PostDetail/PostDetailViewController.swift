@@ -792,12 +792,21 @@ class PostDetailViewController: UIViewController {
             self?.uploadImageTapped()
         }
         presenter.viewDidLoad()
+        refreshCurrentAccountUID()
+    }
+
+    /// 当前登录 UID 是异步从账号缓存读的：读到（或切账号后变了）要刷新主楼，
+    /// 否则主楼可能在 UID 到达前就建好，自己帖子的编辑按钮一直不出现。
+    /// 还在骨架屏时 scheduleHeaderReload 会自己跳过，内容渲染时整表重载自然带上。
+    /// 每次回到本页也重读一次（只是读缓存快照），覆盖在本页登录/切账号后返回的情形。
+    private func refreshCurrentAccountUID() {
         Task { [weak self] in
             guard let self else { return }
             let account = await self.accountRefresher.cachedAccount()
             let newUID = account?.nodeSeekUID
             guard self.currentAccountUID != newUID else { return }
             self.currentAccountUID = newUID
+            self.scheduleHeaderReload()
         }
     }
 
@@ -805,6 +814,7 @@ class PostDetailViewController: UIViewController {
         super.viewDidAppear(animated)
         navigationController?.interactivePopGestureRecognizer?.isEnabled =
             (navigationController?.viewControllers.count ?? 0) > 1
+        refreshCurrentAccountUID()
     }
 
     override func viewDidDisappear(_ animated: Bool) {

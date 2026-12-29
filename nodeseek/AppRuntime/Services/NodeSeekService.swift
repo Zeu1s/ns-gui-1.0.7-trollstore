@@ -647,7 +647,10 @@ actor PostSummaryResolver {
             lastActivityText: Self.lastActivityText(from: detail),
             avatarURL: detail.avatarURL,
             authorProfileURL: detail.authorProfileURL,
-            authorBadgeTexts: detail.authorBadgeTexts
+            // 列表行不带「楼主」：详情徽章回填摘要时滤掉 is-poster，只留文字。
+            authorBadgeTexts: detail.authorBadges
+                .filter { $0.hasClass("is-poster") == false && $0.text != "楼主" }
+                .map(\.text)
         )
     }
 

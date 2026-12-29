@@ -27,7 +27,7 @@ enum AppCrashReporter {
                     writeCrashReport(text)
                 }
             } catch {
-                AppLog.warning(.runtime, "读取崩溃报告失败: \(error.localizedDescription)")
+                AppLog.critical(.warning, .runtime, "读取崩溃报告失败: \(error.localizedDescription)")
             }
             reporter.purgePendingCrashReport()
         }
@@ -35,7 +35,7 @@ enum AppCrashReporter {
         do {
             try reporter.enableAndReturnError()
         } catch {
-            AppLog.warning(.runtime, "启动崩溃监控失败: \(error.localizedDescription)")
+            AppLog.critical(.warning, .runtime, "启动崩溃监控失败: \(error.localizedDescription)")
         }
     }
 
@@ -86,14 +86,15 @@ enum AppCrashReporter {
         let url = directory.appendingPathComponent("nodeseek-crash-\(formatter.string(from: Date())).log")
         let header = "崩溃时间: \(Date())\n"
         try? (header + text).write(to: url, atomically: true, encoding: .utf8)
-        AppLog.important(.error, .runtime, "已保存崩溃报告: \(url.lastPathComponent)")
-        // 崩溃堆栈全文同步写入监控日志：导出监控日志即可获得完整崩溃数据，
+        // 崩溃落盘不受文件日志开关控制：crash 文件照常写，堆栈全文也同步
+        // 写入监控日志分段，导出监控日志即可获得完整崩溃数据，
         // 不依赖单独的 crash 文件。
-        AppLog.important(.error, .runtime, "===== 崩溃报告开始 =====")
+        AppLog.critical(.error, .runtime, "已保存崩溃报告: \(url.lastPathComponent)")
+        AppLog.critical(.error, .runtime, "===== 崩溃报告开始 =====")
         for chunk in Self.chunked(text, size: 3_800) {
-            AppLog.important(.error, .runtime, chunk)
+            AppLog.critical(.error, .runtime, chunk)
         }
-        AppLog.important(.error, .runtime, "===== 崩溃报告结束 =====")
+        AppLog.critical(.error, .runtime, "===== 崩溃报告结束 =====")
     }
 
     private static func chunked(_ text: String, size: Int) -> [String] {

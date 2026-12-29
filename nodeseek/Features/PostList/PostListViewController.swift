@@ -121,8 +121,7 @@ class PostListViewController: UIViewController {
             pointSize: PostListTopBarStyle.Menu.symbolPointSize,
             weight: PostListTopBarStyle.Menu.symbolWeight
         )
-        let image = UIImage(systemName: "gearshape", withConfiguration: symbolConfig)
-            ?? UIImage(systemName: "square.and.pencil", withConfiguration: symbolConfig)
+        let image = NodeSeekIcon.editTwo.image(pointSize: PostListTopBarStyle.Menu.symbolPointSize)
         var configuration = UIButton.Configuration.plain()
         configuration.baseForegroundColor = .label
         configuration.image = image?.withRenderingMode(.alwaysTemplate)
@@ -160,8 +159,7 @@ class PostListViewController: UIViewController {
         )
         var configuration = UIButton.Configuration.plain()
         configuration.baseForegroundColor = .label
-        configuration.image = UIImage(systemName: "magnifyingglass", withConfiguration: symbolConfig)?
-            .withRenderingMode(.alwaysTemplate)
+        configuration.image = NodeSeekIcon.search.image(pointSize: PostListTopBarStyle.Menu.symbolPointSize)
         configuration.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8)
         configuration.background.backgroundColor = .clear
         configuration.background.cornerRadius = 0
@@ -621,8 +619,14 @@ class PostListViewController: UIViewController {
             queue: .main
         ) { [weak self] notification in
             guard let unreadCount = NodeSeekNotificationUnreadCountEvent.unreadCount(from: notification) else { return }
-            UIApplication.shared.applicationIconBadgeNumber = unreadCount.all
-            self?.presenter.didReceiveNotificationUnreadCountUpdate(unreadCount)
+            // 图标角标与底栏角标同源：都只认本地三列表推算，
+            // 事件里带的数字（可能源自服务器计数）不直接上图标。
+            let badgeCount = NodeSeekNotificationMemoryCache.shared.badgeReadyUnreadCount(
+                unreadCount,
+                ownerID: CurrentAccountStore.shared.syncCachedUserID()
+            )
+            UIApplication.shared.applicationIconBadgeNumber = badgeCount.all
+            self?.presenter.didReceiveNotificationUnreadCountUpdate(badgeCount)
         }
     }
 

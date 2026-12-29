@@ -212,7 +212,15 @@ final class PostListSideMenuViewController: UIViewController {
         let button = UIButton(type: .system)
         let symbolConfiguration = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
         var configuration = UIButton.Configuration.plain()
-        configuration.image = UIImage(systemName: systemImageName, withConfiguration: symbolConfiguration)
+        // 有站点原版图标的菜单项优先用站点图标，其余保留系统图标。
+        let siteIcon: NodeSeekIcon? = switch systemImageName {
+        case "gearshape": .settingTwo
+        case "magnifyingglass": .search
+        case "square.and.pencil": .write
+        default: nil
+        }
+        configuration.image = siteIcon?.image(pointSize: 18)
+            ?? UIImage(systemName: systemImageName, withConfiguration: symbolConfiguration)
         configuration.imagePadding = 10
         configuration.baseForegroundColor = .label
         configuration.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)

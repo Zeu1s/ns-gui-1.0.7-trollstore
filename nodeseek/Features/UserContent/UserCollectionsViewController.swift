@@ -28,6 +28,8 @@ final class UserCollectionsViewController: UIViewController {
     private var isLoadingFirstPage = false
     private var isLoadingMore = false
     private var isCurrentUsersCollection = false
+    /// 当前登录账号 UID，落盘缓存按它分桶（切账号读不到旧桶）。
+    private var ownerUID: Int?
     private var removalInProgressPostID: Int?
     private var lastBatchFetchRequestedCount: Int?
     /// 加载代次：刷新（首屏重拉）时递增，作废在途的加载更多，
@@ -124,6 +126,7 @@ final class UserCollectionsViewController: UIViewController {
                 guard generation == loadGeneration else { return }
                 self.uid = uid
                 let currentUserID = await currentAccountStore.snapshot()?.account.nodeSeekUID
+                ownerUID = currentUserID
                 isCurrentUsersCollection = currentUserID == uid
                 finishFirstPage(records: loaded)
             } catch {
@@ -311,22 +314,47 @@ final class UserCollectionsViewController: UIViewController {
         present(alert, animated: true)
     }
 
+    /// 已知计数：接口值、浏览记录（>0）、落盘缓存、已补抓值（>0）任一来源
+    /// 有数才算已知；全无就是未补到，显示「–」而不是假 0。
+    /// 补抓回来的 0 分不清是真 0 还是详情没给数，按未知处理。
+    private func knownCounts(for record: UserCollectionRecord) -> (view: Int?, reply: Int?) {
+        let resolvedSummary = resolvedPostSummaries[record.postID]
+        let visited = visitedStore.record(forPostID: "\(record.postID)")
+        let cached = UserContentMetadataCache.shared.entry(ownerUID: ownerUID, postID: record.postID)
+        let viewCandidates = [
+            record.viewCount,
+            cached?.viewCount,
+            (visited?.viewCount ?? 0) > 0 ? visited?.viewCount : nil,
+            (resolvedSummary?.viewCount ?? 0) > 0 ? resolvedSummary?.viewCount : nil
+        ].compactMap { $0 }
+        let replyCandidates = [
+            record.replyCount,
+            cached?.replyCount,
+            (visited?.replyCount ?? 0) > 0 ? visited?.replyCount : nil,
+            (resolvedSummary?.replyCount ?? 0) > 0 ? resolvedSummary?.replyCount : nil
+        ].compactMap { $0 }
+        return (viewCandidates.max(), replyCandidates.max())
+    }
+
     private func postSummary(for record: UserCollectionRecord) -> PostSummary {
         let resolvedSummary = resolvedPostSummaries[record.postID]
         let resolvedAuthorName = (resolvedSummary?.authorName ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let cachedStatistics = visitedStore.record(forPostID: "\(record.postID)")
+        // 先显落盘缓存（作者/头像/板块/主页链接，徽章靠主页链接），
+        // 后台补抓回来再更正，不跳版。
+        let cached = UserContentMetadataCache.shared.entry(ownerUID: ownerUID, postID: record.postID)
+        let counts = knownCounts(for: record)
         return PostSummary(
             id: "\(record.postID)",
             title: record.title,
             url: NodeSeekSite.postURL(id: "\(record.postID)", page: 1),
-            authorName: resolvedAuthorName.isEmpty ? record.authorName ?? "" : resolvedAuthorName,
-            nodeName: resolvedSummary?.nodeName,
-            replyCount: max(max(resolvedSummary?.replyCount ?? 0, record.replyCount ?? 0), cachedStatistics?.replyCount ?? 0),
-            viewCount: max(max(resolvedSummary?.viewCount ?? 0, record.viewCount ?? 0), cachedStatistics?.viewCount ?? 0),
+            authorName: resolvedAuthorName.isEmpty ? record.authorName ?? cached?.authorName ?? "" : resolvedAuthorName,
+            nodeName: resolvedSummary?.nodeName ?? cached?.nodeName,
+            replyCount: counts.reply ?? 0,
+            viewCount: counts.view ?? 0,
             lastActivityText: record.lastActivityText,
-            avatarURL: resolvedSummary?.avatarURL ?? record.avatarURL,
-            authorProfileURL: resolvedSummary?.authorProfileURL,
+            avatarURL: resolvedSummary?.avatarURL ?? record.avatarURL ?? cached?.avatarURL,
+            authorProfileURL: resolvedSummary?.authorProfileURL ?? cached?.authorProfileURL,
             authorBadgeTexts: resolvedSummary?.authorBadgeTexts ?? []
         )
     }
@@ -343,9 +371,9 @@ final class UserCollectionsViewController: UIViewController {
               summaryRequests.contains(record.postID) == false else { return }
         summaryRequests.insert(record.postID)
 
-        let cached = visitedStore.record(forPostID: "\(record.postID)")
-        let fallbackViewCount = max(record.viewCount ?? 0, cached?.viewCount ?? 0)
-        let fallbackReplyCount = max(record.replyCount ?? 0, cached?.replyCount ?? 0)
+        let counts = knownCounts(for: record)
+        let fallbackViewCount = counts.view ?? 0
+        let fallbackReplyCount = counts.reply ?? 0
 
         Task { [weak self] in
             let summary = await PostSummaryResolver.shared.resolveHistoryMetadata(
@@ -359,6 +387,22 @@ final class UserCollectionsViewController: UIViewController {
                 self.summaryRequests.remove(record.postID)
                 guard self.displayMode == .content, let summary else { return }
                 self.resolvedPostSummaries[record.postID] = summary
+                // 补到的落盘，下次打开先显缓存。计数只存确有其数的：
+                // 0 分不清真假，存了会把假 0 固化下来。
+                let known = self.knownCounts(for: record)
+                UserContentMetadataCache.shared.store(
+                    ownerUID: self.ownerUID,
+                    postID: record.postID,
+                    entry: UserContentMetadataCache.Entry(
+                        viewCount: known.view,
+                        replyCount: known.reply,
+                        authorName: summary.authorName.isEmpty ? nil : summary.authorName,
+                        avatarURLString: summary.avatarURL?.absoluteString,
+                        authorProfileURLString: summary.authorProfileURL?.absoluteString,
+                        nodeName: summary.nodeName,
+                        updatedAt: Date().timeIntervalSince1970
+                    )
+                )
                 guard let row = self.records.firstIndex(where: { $0.postID == record.postID }) else { return }
                 self.tableNode.reloadRows(at: [IndexPath(row: row, section: 0)], with: .none)
             }
@@ -408,6 +452,7 @@ extension UserCollectionsViewController: ASTableDataSource {
         case .content:
             let record = records[indexPath.row]
             let post = postSummary(for: record)
+            let counts = knownCounts(for: record)
             // 行即将生成才去补元数据：收藏接口一行只给 post_id/rank/title，
             // 每行都得抓一次整页详情，一次性铺开会把排速队列堆到十几层。
             // 异步一跳，避免在 Texture 生成 cell 的过程中改数据源。
@@ -415,7 +460,11 @@ extension UserCollectionsViewController: ASTableDataSource {
                 self?.requestSummaryIfNeeded(for: record)
             }
             return {
-                PostSummaryCellNode(post: post)
+                PostSummaryCellNode(
+                    post: post,
+                    viewCountIsKnown: counts.view != nil,
+                    replyCountIsKnown: counts.reply != nil
+                )
             }
         case .skeleton:
             return {

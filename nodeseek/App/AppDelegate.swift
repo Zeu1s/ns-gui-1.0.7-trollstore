@@ -24,6 +24,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         Task { @MainActor in
             HiddenWebViewResourceBlocker.prewarm()
         }
+        // 冷启动已登录时后台预取自己 readme 落盘，进「我的」时直接显缓存；
+        // 延后几秒避开首屏请求，未登录或缓存仍新鲜时预取入口内部直接跳过。
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            ProfileTabViewController.prefetchOwnReadmeIfNeeded()
+        }
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
         let buildNumber = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
         let systemVersion = UIDevice.current.systemVersion

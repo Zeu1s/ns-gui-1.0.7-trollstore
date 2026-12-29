@@ -137,8 +137,8 @@ private final class NodeSeekNotificationDiskCache {
     /// 此前每补全一条通知正文就同步把整份 snapshot decode 出来再 encode 回去，
     /// 且在 @MainActor 上做。现在调用方先 debounce 合并，这里再把
     /// decode 合并 + encode + 写 UserDefaults 全部放到后台串行队列，
-    /// 主线程只传值类型副本进来。消息会话也一并持久化：已读状态参与未读数
-    /// reconcile，避免启动初期服务器陈旧的 message 计数先上角标、列表落地后又消失。
+    /// 主线程只传值类型副本进来。消息会话也一并持久化供列表秒开；
+    /// 磁盘快照不参与角标推算，冷启动等第一轮网络列表落地后才亮。
     func store(
         atMeRecords: [NodeSeekNotificationRecord]?,
         replyRecords: [NodeSeekNotificationRecord]?,
@@ -235,6 +235,13 @@ final class NodeSeekNotificationMemoryCache {
     private var replyRecords: [NodeSeekNotificationRecord]?
     private var messageRecords: [NodeSeekMessageConversationRecord]?
     private var unreadCount: NodeSeekNotificationUnreadCount?
+    /// 本进程、当前账号下已经由网络列表落地过的标签页。
+    ///
+    /// 磁盘快照恢复出来的列表不算：冷启动第一轮列表落地前，旧快照里的未读
+    /// 可能早已在别处读完，拿它亮角标就是假阳性。内容补全、本地标记已读、
+    /// 消息页把缓存列表写回等非网络落地的 `store` 也不算，必须由调用方
+    /// 明确传 `marksAsFreshlyLoaded`。切账号时清空，新账号重新等第一轮列表。
+    private var freshlyLoadedTabs: Set<NodeSeekNotificationTab> = []
 
     /// 待落盘的一份完整内存状态。落盘走 debounce 合并：正文补全每完成一条
     /// 就 store 一次、预取每轮连着 store 三份列表，此前每次都整份
@@ -267,10 +274,13 @@ final class NodeSeekNotificationMemoryCache {
         )
     }
 
+    /// `marksAsFreshlyLoaded` 只许网络列表刚落地时传 `true`（预取、消息页加载），
+    /// 它决定这一页的本地未读推算能不能上角标；其余写回一律保持 `false`。
     func store(
         records: [NodeSeekNotificationRecord],
         for tab: NodeSeekNotificationTab,
-        ownerID: Int?
+        ownerID: Int?,
+        marksAsFreshlyLoaded: Bool = false
     ) {
         guard prepare(for: ownerID) else { return }
         let resolvedRecords = NodeSeekNotificationReadStateStore.shared.applyingLocalReadState(
@@ -286,19 +296,26 @@ final class NodeSeekNotificationMemoryCache {
         case .message:
             return
         }
+        if marksAsFreshlyLoaded {
+            freshlyLoadedTabs.insert(tab)
+        }
         guard let ownerID else { return }
         schedulePersist(ownerID: ownerID)
     }
 
     func store(
         messageRecords: [NodeSeekMessageConversationRecord],
-        ownerID: Int?
+        ownerID: Int?,
+        marksAsFreshlyLoaded: Bool = false
     ) {
         guard prepare(for: ownerID) else { return }
         self.messageRecords = NodeSeekNotificationReadStateStore.shared.applyingLocalReadState(
             to: messageRecords,
             ownerID: ownerID
         )
+        if marksAsFreshlyLoaded {
+            freshlyLoadedTabs.insert(.message)
+        }
         guard let ownerID else { return }
         schedulePersist(ownerID: ownerID)
     }
@@ -393,111 +410,82 @@ final class NodeSeekNotificationMemoryCache {
         }
     }
 
+    /// 服务器计数只作刷新信号登记，不直接上角标：存进缓存、返回给调用方的
+    /// 都是本地三列表推算值，快照消费者（底栏缓存渲染、消息页恢复）因此
+    /// 永远拿不到服务器那个可能长期挂假未读的数字。
     @discardableResult
     func store(
         unreadCount: NodeSeekNotificationUnreadCount,
-        ownerID: Int?
+        ownerID: Int?,
+        isServerSignal: Bool = false
     ) -> NodeSeekNotificationUnreadCount? {
         guard prepare(for: ownerID) else { return nil }
-        let reconciledCount = reconciledUnreadCount(unreadCount)
-        self.unreadCount = reconciledCount
-        return reconciledCount
+        let localCount = localBadgeUnreadCount()
+        // 只有真从服务器拉回来的计数才记差异日志；本地写回传进来的
+        // 旧计数不是服务器信号，记了会把日志里的"服务器"一行写假。
+        if isServerSignal {
+            logBadgeCorrection(remote: unreadCount, final: localCount)
+        }
+        self.unreadCount = localCount
+        return localCount
     }
 
-    /// 本地记录只用来**压低**服务器计数，绝不允许抬高。
+    /// 角标只认本地三列表推算，服务器 `unread-count` 不参与。
     ///
-    /// 两个方向都测过了（build 127 真机日志，`角标本地修正` 一行出现 7 次，每次都是
-    /// `服务器=all:4,atMe:0,reply:0,message:4 → 本地=all:0`）：
-    /// 服务器那个 `message:4` 是滞后的假数字，本地三份列表全是已读。
-    ///
-    /// 所以这里既不能像最早那样无条件覆盖（陈旧快照能凭空凑出一个更大的数），
-    /// 也不能像上一轮那样"只信本次进程拉过的数据"（冷启动没有可信标签页，
-    /// 就会先把服务器的假 4 画到角标上，等预取回来才归零 —— 用户看到的
-    /// "首开亮一下、稍后归零"就是这么来的）。
-    /// 取小同时堵住两头：陈旧快照抬不高，服务器滞后时本地赢，
-    /// 而磁盘快照还原出来的记录仍然有效，因为它还原后还过了持久本地已读账本。
-    private func reconciledUnreadCount(
-        _ remoteCount: NodeSeekNotificationUnreadCount
-    ) -> NodeSeekNotificationUnreadCount {
-        var reconciled = remoteCount
-        applyLocalReadCount(&reconciled, for: .atMe, records: atMeRecords)
-        applyLocalReadCount(&reconciled, for: .reply, records: replyRecords)
-        applyLocalReadCount(&reconciled, for: .message, records: messageRecords)
-        logBadgeCorrection(remote: remoteCount, final: reconciled)
-        return reconciled
+    /// 实测服务器会长期挂假未读（`unread-count` 报 message:1，私信列表
+    /// 50 条会话全部已读，站点页眉同样误报），旧的"与服务器取小"仍有漏：
+    /// 磁盘快照里的旧未读、或列表还没刷新时，取小结果照样能亮。
+    /// 现在每一页只数本进程内网络列表落地过的那份记录（记录已过本地
+    /// 已读账本）；还没落地的页按 0 处理——冷启动第一轮列表回来前不亮，
+    /// 磁盘快照旧未读不直接亮。真未读在对应列表落地后立即计入，
+    /// 服务器计数只用来触发预取/刷新这一轮列表。
+    private func localBadgeUnreadCount() -> NodeSeekNotificationUnreadCount {
+        var count = NodeSeekNotificationUnreadCount.zero
+        for tab in NodeSeekNotificationTab.allCases {
+            count.setCount(localUnreadCount(for: tab) ?? 0, for: tab)
+        }
+        return count
     }
 
-    private func applyLocalReadCount(
-        _ count: inout NodeSeekNotificationUnreadCount,
-        for tab: NodeSeekNotificationTab,
-        records: [NodeSeekNotificationRecord]?
-    ) {
-        guard let records else { return }
-        let local = records.reduce(0) { $0 + ($1.isViewed ? 0 : $1.displayUnreadCount) }
-        count.setCount(min(count.count(for: tab), local), for: tab)
+    /// 某一页的本地未读推算；该页本进程还没由网络列表落地（只有磁盘
+    /// 快照或根本没数据）时返回 `nil`，不参与角标。
+    private func localUnreadCount(for tab: NodeSeekNotificationTab) -> Int? {
+        guard freshlyLoadedTabs.contains(tab) else { return nil }
+        switch tab {
+        case .atMe:
+            return atMeRecords?.reduce(0) { $0 + ($1.isViewed ? 0 : $1.displayUnreadCount) }
+        case .reply:
+            return replyRecords?.reduce(0) { $0 + ($1.isViewed ? 0 : $1.displayUnreadCount) }
+        case .message:
+            return messageRecords?.reduce(0) { $0 + ($1.isViewed ? 0 : $1.displayUnreadCount) }
+        }
     }
 
-    private func applyLocalReadCount(
-        _ count: inout NodeSeekNotificationUnreadCount,
-        for tab: NodeSeekNotificationTab,
-        records: [NodeSeekMessageConversationRecord]?
-    ) {
-        guard let records else { return }
-        let local = records.reduce(0) { $0 + ($1.isViewed ? 0 : $1.displayUnreadCount) }
-        count.setCount(min(count.count(for: tab), local), for: tab)
-    }
-
-    /// 只有本地确实改动了数字才记一行，用来判断角标是被谁改的。
+    /// 服务器信号与本地推算不一致时记一行，用来判断假未读挂在哪一页。
+    /// 只在服务器计数登记（`store(unreadCount:)`）时记，角标渲染路径不记，
+    /// 避免每次切页都刷一行。
     private func logBadgeCorrection(
         remote: NodeSeekNotificationUnreadCount,
         final: NodeSeekNotificationUnreadCount
     ) {
         guard remote != final else { return }
-        let localCounts = [
-            "atMe:\(localUnreadCount(for: .atMe))",
-            "reply:\(localUnreadCount(for: .reply))",
-            "message:\(localUnreadCount(for: .message))"
-        ].joined(separator: ",")
+        let localCounts = NodeSeekNotificationTab.allCases.map { tab in
+            "\(tab):\(localUnreadCount(for: tab).map(String.init) ?? "未落地")"
+        }.joined(separator: ",")
         AppLog.info(
             .account,
-            "角标本地修正: 服务器=all:\(remote.all),atMe:\(remote.atMe),reply:\(remote.reply),"
-                + "message:\(remote.message) → 最终=all:\(final.all),atMe:\(final.atMe),"
+            "角标本地推算: 服务器=all:\(remote.all),atMe:\(remote.atMe),reply:\(remote.reply),"
+                + "message:\(remote.message) → 角标=all:\(final.all),atMe:\(final.atMe),"
                 + "reply:\(final.reply),message:\(final.message) 本地推算=\(localCounts)"
         )
     }
 
-    /// 只给日志用：没有该标签页的列表数据时返回"无"，那一页就不参与修正。
-    private func localUnreadCount(for tab: NodeSeekNotificationTab) -> String {
-        switch tab {
-        case .atMe:
-            return atMeRecords.map { records in
-                "\(records.reduce(0) { $0 + ($1.isViewed ? 0 : $1.displayUnreadCount) })"
-            } ?? "无"
-        case .reply:
-            return replyRecords.map { records in
-                "\(records.reduce(0) { $0 + ($1.isViewed ? 0 : $1.displayUnreadCount) })"
-            } ?? "无"
-        case .message:
-            return messageRecords.map { records in
-                "\(records.reduce(0) { $0 + ($1.isViewed ? 0 : $1.displayUnreadCount) })"
-            } ?? "无"
-        }
-    }
-
-    /// 任何要上角标的计数都先过这里：本地列表用来压低服务器可能滞后的计数
-    /// （服务端已读提交是异步 WebView，经常回写慢）。三个发布入口都必须走。
-    ///
-    /// 还有一道"没数据就不许亮"的门：某一份列表还没落地时，那个标签页**只**有服务器
-    /// 那一个数字可依，而服务器这个数在实测里会长期挂着一条私信列表里根本不存在的
-    /// 未读（`unread-count` 报 message:1，`message/list` 的 50 条会话全部 `viewed:1`，
-    /// 站点页眉自己也画成"通知 1"）。所以那种情况下这一页按 0 处理，等列表落地再渲染。
+    /// 任何要上角标的计数都先过这里。入参保留是为了兼容现有发布入口，
+    /// 但它（无论来自服务器还是旧缓存）一律不参与计算，结果只由本地
+    /// 三列表推算决定；账号对不上时归零，绝不把别人的数字画出去。
     func badgeReadyUnreadCount(_ remoteCount: NodeSeekNotificationUnreadCount, ownerID: Int?) -> NodeSeekNotificationUnreadCount {
         guard prepare(for: ownerID) else { return .zero }
-        var reconciled = reconciledUnreadCount(remoteCount)
-        if atMeRecords == nil { reconciled.setCount(0, for: .atMe) }
-        if replyRecords == nil { reconciled.setCount(0, for: .reply) }
-        if messageRecords == nil { reconciled.setCount(0, for: .message) }
-        return reconciled
+        return localBadgeUnreadCount()
     }
 
     private func prepare(for ownerID: Int?) -> Bool {
@@ -530,6 +518,9 @@ final class NodeSeekNotificationMemoryCache {
                 )
             }
             unreadCount = nil
+            // 磁盘快照只供列表秒开，不供角标：新账号（及冷启动）三页都
+            // 重新等本进程第一轮网络列表落地后才计入推算。
+            freshlyLoadedTabs = []
         }
         return true
     }
@@ -786,18 +777,33 @@ final class NodeSeekNotificationPrefetcher {
                 AppLog.debug(.account, "打开帖子标记通知已读提交延后: \(error.localizedDescription)")
             }
         }
-        guard markedTabCount > 0, var count = nextCount else { return }
+        guard markedTabCount > 0 else { return }
 
+        var fetchedServerSignal = false
         if hasFailedSubmission == false {
-            // 提交都成功了就用服务端权威值收尾；服务端回写慢时，
-            // store 内部按本地列表取小的纠偏仍然压住旧值。
+            // 服务器计数只作刷新信号登记，角标仍由本地三列表推算；
+            // 拉不到也不影响本地已读立即反映到角标。
             AppLog.info(.account, "通知计数拉取来源=打开帖子标记已读")
             if let remoteCount = try? await client.loadUnreadCount() {
-                count = remoteCount
+                nextCount = remoteCount
+                fetchedServerSignal = true
             }
         }
+        if let nextCount {
+            NodeSeekNotificationMemoryCache.shared.store(
+                unreadCount: nextCount,
+                ownerID: ownerID,
+                isServerSignal: fetchedServerSignal
+            )
+        }
+        postBadgeReadyUnreadCount(ownerID: ownerID)
+    }
+
+    /// 发布角标的唯一出口：只发本地三列表推算值。
+    /// 列表一落地就发，真未读不用等服务器计数回来；列表全已读也立即归零。
+    private func postBadgeReadyUnreadCount(ownerID: Int) {
         NodeSeekNotificationUnreadCountEvent.post(
-            NodeSeekNotificationMemoryCache.shared.store(unreadCount: count, ownerID: ownerID) ?? count
+            NodeSeekNotificationMemoryCache.shared.badgeReadyUnreadCount(.zero, ownerID: ownerID)
         )
     }
 
@@ -826,9 +832,11 @@ final class NodeSeekNotificationPrefetcher {
         NodeSeekNotificationMemoryCache.shared.store(
             records: cachedAtMeRecords,
             for: .atMe,
-            ownerID: ownerID
+            ownerID: ownerID,
+            marksAsFreshlyLoaded: true
         )
         NodeSeekNotificationCacheEvent.post(ownerID: ownerID)
+        postBadgeReadyUnreadCount(ownerID: ownerID)
         startContentEnrichment(for: cachedAtMeRecords, tab: .atMe, ownerID: ownerID)
 
         // @我成功返回后才开始后两个请求，避免首屏内容被并发网络请求拖慢。
@@ -847,9 +855,11 @@ final class NodeSeekNotificationPrefetcher {
             NodeSeekNotificationMemoryCache.shared.store(
                 records: cachedReplyRecords,
                 for: .reply,
-                ownerID: ownerID
+                ownerID: ownerID,
+                marksAsFreshlyLoaded: true
             )
             NodeSeekNotificationCacheEvent.post(ownerID: ownerID)
+            postBadgeReadyUnreadCount(ownerID: ownerID)
             startContentEnrichment(for: cachedReplyRecords, tab: .reply, ownerID: ownerID)
         } catch is CancellationError {
             return
@@ -864,9 +874,11 @@ final class NodeSeekNotificationPrefetcher {
                     from: records,
                     currentUserID: ownerID
                 ),
-                ownerID: ownerID
+                ownerID: ownerID,
+                marksAsFreshlyLoaded: true
             )
             NodeSeekNotificationCacheEvent.post(ownerID: ownerID)
+            postBadgeReadyUnreadCount(ownerID: ownerID)
         } catch is CancellationError {
             return
         } catch {
@@ -874,17 +886,16 @@ final class NodeSeekNotificationPrefetcher {
         }
 
         do {
+            // 服务器计数只作刷新信号：登记后发布本地推算，假未读不上角标。
+            // 某一页列表本轮失败时那一页仍按此前已落地的本地列表推算，
+            // 从未落地的页按 0，不拿服务器数字补位。
             let count = try await unreadCount
-            let reconciledCount = NodeSeekNotificationMemoryCache.shared.store(
+            NodeSeekNotificationMemoryCache.shared.store(
                 unreadCount: count,
-                ownerID: ownerID
-            ) ?? count
-            // 消息列表可能尚未落地，reconcile 后再发布，避免陈旧 message 计数上角标。
-            let badgeReadyCount = NodeSeekNotificationMemoryCache.shared.badgeReadyUnreadCount(
-                reconciledCount,
-                ownerID: ownerID
+                ownerID: ownerID,
+                isServerSignal: true
             )
-            NodeSeekNotificationUnreadCountEvent.post(badgeReadyCount)
+            postBadgeReadyUnreadCount(ownerID: ownerID)
             NodeSeekNotificationCacheEvent.post(ownerID: ownerID)
         } catch is CancellationError {
             return

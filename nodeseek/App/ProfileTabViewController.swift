@@ -464,6 +464,97 @@ final class ProfileTabViewController: UIViewController {
         } else {
             UserDefaults.standard.removeObject(forKey: readmeCacheKey(for: userID))
         }
+        // 一并记落盘时间，供后台预取判断新鲜度；确认无 readme 时也记，
+        // 免得没写 readme 的账号每次启动都重复预取一轮。
+        UserDefaults.standard.set(
+            Date().timeIntervalSince1970,
+            forKey: readmeCacheUpdatedAtKey(for: userID)
+        )
+    }
+
+    private static func readmeCacheUpdatedAtKey(for userID: Int) -> String {
+        "NodeSeekProfile.readmeUpdatedAt.\(userID)"
+    }
+
+    private static func cachedReadmeUpdatedAt(for userID: Int) -> Date? {
+        let timestamp = UserDefaults.standard.double(forKey: readmeCacheUpdatedAtKey(for: userID))
+        return timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
+    }
+
+    // MARK: - 自己 readme 后台预取
+
+    /// 预取新鲜度：上次成功落盘在此时限内就不再预取。readme 很少变，
+    /// 且资料页打开时本来就会照常刷新，预取只是让首显直接有缓存。
+    private static let readmePrefetchFreshness: TimeInterval = 6 * 60 * 60
+    /// 同一账号两次预取尝试的最小间隔（失败也算），避免冷启动与登录成功连着打两轮。
+    private static let readmePrefetchRetryInterval: TimeInterval = 5 * 60
+    private static var readmePrefetchInFlightUserID: Int?
+    private static var readmePrefetchLastAttempt: (userID: Int, at: Date)?
+
+    /// 冷启动入口：账号缓存里已是登录态才预取，未登录直接跳过，失败静默。
+    static func prefetchOwnReadmeIfNeeded() {
+        Task { @MainActor in
+            guard let account = await CurrentAccountStore.shared.snapshot()?.account,
+                  account.isLoggedIn,
+                  let userID = account.nodeSeekUID else {
+                return
+            }
+            prefetchReadme(for: userID)
+        }
+    }
+
+    /// 登录成功入口：账号缓存还是登录前的，先强制刷新一次账号拿到自己 UID 再预取；
+    /// 这次刷新与调用方 onClose 里的账号刷新会经 CurrentAccountRefresher 合并成同一任务。
+    static func prefetchOwnReadmeAfterLogin() {
+        Task { @MainActor in
+            let account = await CurrentAccountRefresher.shared.refreshIfNeeded(force: true, maxAge: 0)
+            guard let account, account.isLoggedIn, let userID = account.nodeSeekUID else {
+                return
+            }
+            // 登录成功是明确信号，不受失败重试节流限制（新鲜度与进行中判断仍生效）。
+            prefetchReadme(for: userID, bypassRetryThrottle: true)
+        }
+    }
+
+    private static func prefetchReadme(for userID: Int, bypassRetryThrottle: Bool = false) {
+        if let updatedAt = cachedReadmeUpdatedAt(for: userID),
+           Date().timeIntervalSince(updatedAt) < readmePrefetchFreshness {
+            return
+        }
+        guard readmePrefetchInFlightUserID != userID else { return }
+        if bypassRetryThrottle == false,
+           let lastAttempt = readmePrefetchLastAttempt,
+           lastAttempt.userID == userID,
+           Date().timeIntervalSince(lastAttempt.at) < readmePrefetchRetryInterval {
+            return
+        }
+        readmePrefetchInFlightUserID = userID
+        readmePrefetchLastAttempt = (userID: userID, at: Date())
+        Task { @MainActor in
+            defer {
+                if readmePrefetchInFlightUserID == userID {
+                    readmePrefetchInFlightUserID = nil
+                }
+            }
+            let client = NodeSeekAccountSettingsClient()
+            // 与资料页同一顺序：先空间页 SSR，拿不准再回落 getInfo。
+            // 不走空间页 WebView 抓取兜底——后台预取不值得握全局页面动作锁，
+            // 失败静默，等用户进资料页时原链路再补。
+            if let ssrReadme = await client.loadReadmeViaSpaceSSR(userID: userID),
+               let accepted = acceptableSSRReadme(ssrReadme) {
+                storeCachedReadme(accepted, for: userID)
+                return
+            }
+            guard let profile = try? await client.loadProfile(userID: userID) else {
+                return
+            }
+            let trimmedReadme = profile.readme.trimmingCharacters(in: .whitespacesAndNewlines)
+            // getInfo 没给 readme 字段时不落盘：空值不代表没写，别把已有缓存清掉。
+            guard trimmedReadme.isEmpty == false || profile.readmeProvided else {
+                return
+            }
+            storeCachedReadme(trimmedReadme.isEmpty ? nil : trimmedReadme, for: userID)
+        }
     }
 
     private static func isTemporaryServerError(_ error: Error) -> Bool {
@@ -936,7 +1027,7 @@ extension ProfileTabViewController: UITableViewDataSource, UITableViewDelegate {
                     configuration.image = UIImage(systemName: "person.crop.circle.badge.xmark")
                 } else {
                     configuration.text = "设置"
-                    configuration.image = UIImage(systemName: "gearshape")
+                    configuration.image = NodeSeekIcon.settingTwo.image(pointSize: 20)
                 }
                 configuration.imageProperties.tintColor = .secondaryLabel
                 cell.accessoryType = .disclosureIndicator

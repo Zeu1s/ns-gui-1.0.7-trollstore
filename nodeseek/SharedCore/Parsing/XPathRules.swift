@@ -48,7 +48,9 @@ enum XPathRules {
     static let postDetailNextPage = "//*[contains(@class, 'comment-container')]//a[@rel='next' and contains(@class, 'pager-next')]"
     static let contentAuthor = ".//*[contains(@class, 'author-name')]"
     static let contentPosterBadge = ".//*[contains(concat(' ', normalize-space(@class), ' '), ' author-info ')]//*[contains(concat(' ', normalize-space(@class), ' '), ' is-poster ') and normalize-space()='楼主']"
-    static let contentAuthorBadges = ".//*[contains(concat(' ', normalize-space(@class), ' '), ' author-info ')]//*[contains(concat(' ', normalize-space(@class), ' '), ' nsk-badge ') or contains(concat(' ', normalize-space(@class), ' '), ' role-tag ') or contains(@class, 'role-')]"
+    // 楼主（is-poster）与只读（read-only）在站点 CSS 里不依赖 role-tag/nsk-badge 也成立，须单独抓；
+    // role-recycler 靠 contains(@class, 'role-') 命中。
+    static let contentAuthorBadges = ".//*[contains(concat(' ', normalize-space(@class), ' '), ' author-info ')]//*[contains(concat(' ', normalize-space(@class), ' '), ' nsk-badge ') or contains(concat(' ', normalize-space(@class), ' '), ' role-tag ') or contains(@class, 'role-') or contains(concat(' ', normalize-space(@class), ' '), ' is-poster ') or contains(concat(' ', normalize-space(@class), ' '), ' read-only ')]"
     static let contentAuthorProfileLink = ".//*[contains(@class, 'author-name') and @href]"
     static let contentAvatarProfileLink = ".//*[contains(concat(' ', normalize-space(@class), ' '), ' avatar-wrapper ')]//a[contains(@href, '/space/')]"
     static let contentCreatedAt = ".//*[contains(@class, 'date-created')]//time"

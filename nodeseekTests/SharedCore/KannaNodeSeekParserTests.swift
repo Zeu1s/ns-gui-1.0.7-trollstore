@@ -1083,6 +1083,7 @@ struct KannaNodeSeekParserTests {
         let comment = try #require(detail.comments.first)
         #expect(comment.floorText == "#326")
         #expect(comment.isHot)
+        #expect(comment.authorBadges == [AuthorBadge(text: "已停用", className: "nsk-badge role-tag role-abandon")])
         #expect(comment.authorBadgeTexts == ["已停用"])
     }
 
@@ -1123,6 +1124,50 @@ struct KannaNodeSeekParserTests {
 
         let comment = try #require(detail.comments.first)
         #expect(comment.isPoster)
+        // 楼主不再被过滤，与其它头衔一起进 authorBadges，class 供配色还原。
+        #expect(comment.authorBadges == [AuthorBadge(text: "楼主", className: "is-poster role-tag nsk-badge")])
+    }
+
+    @Test func parsesAuthorBadgeTextAndClassName() throws {
+        let html = """
+        <div class="nsk-post">
+            <div class="post-title"><h1><a class="post-title-link" href="/post-1-1">测试详情</a></h1></div>
+            <div id="0" data-comment-id="100" class="content-item">
+                <div class="author-info">
+                    <a href="/space/1" class="author-name">作者甲</a>
+                    <span class="is-poster role-tag nsk-badge">楼主</span>
+                    <span class="nsk-badge role-tag role-admin">管理员</span>
+                </div>
+                <article class="post-content"><p>正文</p></article>
+            </div>
+        </div>
+        <ul class="comments">
+            <li id="1" data-comment-id="101" class="content-item">
+                <div class="author-info">
+                    <a href="/space/2" class="author-name">作者乙</a>
+                    <span class="role-recycler"><span>回收员</span></span>
+                    <span class="nsk-badge read-only">只读</span>
+                    <span class="nsk-badge role-tag role-dev">开发者</span>
+                </div>
+                <article class="post-content"><p>评论</p></article>
+            </li>
+        </ul>
+        """
+        let parser = KannaNodeSeekParser(baseURL: URL(string: "https://www.nodeseek.com")!)
+
+        let detail = try parser.parsePostDetail(html: html, url: URL(string: "https://www.nodeseek.com/post-1-1")!)
+
+        #expect(detail.authorBadges == [
+            AuthorBadge(text: "楼主", className: "is-poster role-tag nsk-badge"),
+            AuthorBadge(text: "管理员", className: "nsk-badge role-tag role-admin")
+        ])
+        #expect(detail.authorBadgeTexts == ["楼主", "管理员"])
+        let comment = try #require(detail.comments.first)
+        #expect(comment.authorBadges == [
+            AuthorBadge(text: "回收员", className: "role-recycler"),
+            AuthorBadge(text: "只读", className: "nsk-badge read-only"),
+            AuthorBadge(text: "开发者", className: "nsk-badge role-tag role-dev")
+        ])
     }
 
     @Test func parsesAuthorProfileURLFromAvatarWrapperFallback() throws {

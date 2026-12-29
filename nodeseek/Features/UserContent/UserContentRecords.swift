@@ -174,3 +174,92 @@ enum UserContentPostSummaryFactory {
         )
     }
 }
+
+/// 主题帖/收藏行元数据落盘缓存。
+///
+/// 两个接口都只回 id/title（收藏甚至只有 post_id/rank/title），作者、头像、
+/// 板块、浏览/评论数全靠逐帖抓详情补。补到的落盘，下次打开先显缓存、
+/// 后台刷新更正，不再每次从假 0 和空白开始。缓存按当前登录账号分桶
+/// （key 带 owner UID，与个人页 readme 缓存同一惯例），切账号读不到
+/// 上一个账号的桶，等于清掉账号相关缓存。
+@MainActor
+final class UserContentMetadataCache {
+    static let shared = UserContentMetadataCache()
+
+    struct Entry: Codable, Equatable {
+        var viewCount: Int?
+        var replyCount: Int?
+        var authorName: String?
+        var avatarURLString: String?
+        var authorProfileURLString: String?
+        var nodeName: String?
+        var updatedAt: Double
+
+        var avatarURL: URL? { avatarURLString.flatMap(URL.init(string:)) }
+        var authorProfileURL: URL? { authorProfileURLString.flatMap(URL.init(string:)) }
+    }
+
+    /// 单账号最多留多少条，超了按更新时间淘汰最旧的，避免无限长。
+    private static let maximumEntryCount = 600
+    private let defaults: UserDefaults
+    /// owner UID -> (postID 字符串 -> 条目)，懒加载、写穿落盘。
+    private var buckets: [Int: [String: Entry]] = [:]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func entry(ownerUID: Int?, postID: Int) -> Entry? {
+        guard let ownerUID else { return nil }
+        return bucket(for: ownerUID)["\(postID)"]
+    }
+
+    /// 合并写入：新值非空才覆盖旧值，补抓偶尔缺字段不会把已缓存的冲掉。
+    func store(ownerUID: Int?, postID: Int, entry newEntry: Entry) {
+        guard let ownerUID else { return }
+        var bucket = bucket(for: ownerUID)
+        var merged = bucket["\(postID)"] ?? newEntry
+        merged.viewCount = newEntry.viewCount ?? merged.viewCount
+        merged.replyCount = newEntry.replyCount ?? merged.replyCount
+        merged.authorName = newEntry.authorName ?? merged.authorName
+        merged.avatarURLString = newEntry.avatarURLString ?? merged.avatarURLString
+        merged.authorProfileURLString = newEntry.authorProfileURLString ?? merged.authorProfileURLString
+        merged.nodeName = newEntry.nodeName ?? merged.nodeName
+        merged.updatedAt = newEntry.updatedAt
+        bucket["\(postID)"] = merged
+        if bucket.count > Self.maximumEntryCount {
+            let overflow = bucket.count - Self.maximumEntryCount
+            let oldestKeys = bucket
+                .sorted { $0.value.updatedAt < $1.value.updatedAt }
+                .prefix(overflow)
+                .map { $0.key }
+            for key in oldestKeys {
+                bucket.removeValue(forKey: key)
+            }
+        }
+        buckets[ownerUID] = bucket
+        persist(bucket, ownerUID: ownerUID)
+    }
+
+    private func bucket(for ownerUID: Int) -> [String: Entry] {
+        if let loaded = buckets[ownerUID] {
+            return loaded
+        }
+        var decoded: [String: Entry] = [:]
+        if let data = defaults.data(forKey: Self.defaultsKey(ownerUID: ownerUID)),
+           let stored = try? JSONDecoder().decode([String: Entry].self, from: data) {
+            decoded = stored
+        }
+        buckets[ownerUID] = decoded
+        return decoded
+    }
+
+    private func persist(_ bucket: [String: Entry], ownerUID: Int) {
+        guard let data = try? JSONEncoder().encode(bucket) else { return }
+        defaults.set(data, forKey: Self.defaultsKey(ownerUID: ownerUID))
+    }
+
+    private static func defaultsKey(ownerUID: Int) -> String {
+        "UserContent.metadataCache.\(ownerUID)"
+    }
+}

@@ -50,7 +50,8 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
 
     private let titleNode = ASTextNode()
     private let authorButtonNode = ASButtonNode()
-    private let authorBadgeNodes: [ASButtonNode]
+    private let authorBadges: [AuthorBadge]
+    private let authorBadgeNodes: [AuthorBadgeNode]
     private let levelDaysBadgeNode = ASButtonNode()
     private var userInfoObserver: NSObjectProtocol?
     private let metadataNode = ASTextNode()
@@ -141,7 +142,8 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
         self.showsReplyActions = showsReplyActions
         self.showsDiscussionEditAction = showsDiscussionEditAction
         self.onTextLayoutInvalidated = onTextLayoutInvalidated
-        self.authorBadgeNodes = content.authorBadgeTexts.map { Self.makeAuthorBadgeNode(text: $0) }
+        self.authorBadges = content.authorBadges
+        self.authorBadgeNodes = content.authorBadges.map { AuthorBadgeStyle.makeNode(badge: $0) }
         self.bodyNodes = DetailContentBlockNodeFactory.makeNodes(
             from: renderedContent ?? [],
             onImageTapped: onImageTapped,
@@ -287,6 +289,10 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
         )
         authorButtonNode.accessibilityLabel = "查看 \(AuthorDisplayPolicy.displayName(from: content.authorName) ?? "作者") 的主页"
 
+        for (node, badge) in zip(authorBadgeNodes, authorBadges) {
+            AuthorBadgeStyle.apply(to: node, badge: badge)
+        }
+
         metadataNode.maximumNumberOfLines = 0
         metadataNode.attributedText = NSAttributedString(
             string: Self.metadataText(for: content),
@@ -300,9 +306,9 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
         configureChickenLegActionButton(count: content.chickenLegCount, isClicked: content.isChickenLegClicked)
         configureOpposeActionButton(count: content.opposeCount, isClicked: content.isOpposeClicked)
         configureFavoriteActionButton(count: content.favoriteCount, isCollected: content.isFavoriteCollected)
-        configureActionButton(replyButtonNode, systemImageName: "arrowshape.turn.up.left", accessibilityLabel: "回复楼主")
-        configureActionButton(commentButtonNode, systemImageName: "text.bubble", accessibilityLabel: "评论帖子")
-        configureActionButton(editButtonNode, systemImageName: "square.and.pencil", accessibilityLabel: "编辑帖子")
+        configureActionButton(replyButtonNode, systemImageName: "circle", accessibilityLabel: "回复楼主", customImage: NodeSeekIcon.comments.image(pointSize: PostDetailContentLayout.reactionSymbolPointSize))
+        configureActionButton(commentButtonNode, systemImageName: "circle", accessibilityLabel: "评论帖子", customImage: NodeSeekIcon.comments.image(pointSize: PostDetailContentLayout.reactionSymbolPointSize))
+        configureActionButton(editButtonNode, systemImageName: "circle", accessibilityLabel: "编辑帖子", customImage: NodeSeekIcon.edit.image(pointSize: PostDetailContentLayout.reactionSymbolPointSize))
         configureLevelDaysBadge()
     }
 
@@ -335,34 +341,6 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
         levelDaysBadgeNode.isUserInteractionEnabled = false
         levelDaysBadgeNode.isHidden = false
         levelDaysBadgeNode.accessibilityLabel = badgeText
-    }
-
-    private static func makeAuthorBadgeNode(text: String) -> ASButtonNode {
-        let node = ASButtonNode()
-        let font = AppTypography.commentBadgeFont()
-        node.setAttributedTitle(
-            NSAttributedString(
-                string: text,
-                attributes: [
-                    .font: font,
-                    .foregroundColor: UIColor.white
-                ]
-            ),
-            for: .normal
-        )
-        node.contentEdgeInsets = UIEdgeInsets(
-            top: AppDisplayScaleSettings.scaled(2),
-            left: AppDisplayScaleSettings.scaled(5),
-            bottom: AppDisplayScaleSettings.scaled(2),
-            right: AppDisplayScaleSettings.scaled(5)
-        )
-        let style = CommentAuthorBadgeStyle.style(for: text)
-        node.cornerRadius = style.cornerRadius
-        node.backgroundColor = style.backgroundColor
-        node.borderWidth = 0
-        node.isUserInteractionEnabled = false
-        node.accessibilityLabel = text
-        return node
     }
 
     private static func titleAttributedText(for content: PostDetailHeaderContent) -> NSAttributedString {
@@ -563,20 +541,28 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
     private func configureLikeActionButton(count: Int?, isClicked: Bool) {
         configureActionButton(
             likeButtonNode,
-            systemImageName: isClicked ? "hand.thumbsup.fill" : "hand.thumbsup",
+            systemImageName: "circle",
             accessibilityLabel: "点赞",
             count: count,
-            color: Self.likeActionColor(isClicked: isClicked)
+            color: Self.likeActionColor(isClicked: isClicked),
+            customImage: NodeSeekIcon.thumbsUp.image(
+                pointSize: PostDetailContentLayout.reactionSymbolPointSize,
+                filled: isClicked
+            )
         )
     }
 
     private func configureOpposeActionButton(count: Int?, isClicked: Bool) {
         configureActionButton(
             opposeButtonNode,
-            systemImageName: isClicked ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+            systemImageName: "circle",
             accessibilityLabel: "反对",
             count: count,
-            color: Self.opposeActionColor(isClicked: isClicked)
+            color: Self.opposeActionColor(isClicked: isClicked),
+            customImage: NodeSeekIcon.thumbsDown.image(
+                pointSize: PostDetailContentLayout.reactionSymbolPointSize,
+                filled: isClicked
+            )
         )
     }
 
@@ -597,10 +583,14 @@ final class PostBodyCellNode: ASCellNode, ThemeRefreshableNode {
     private func configureFavoriteActionButton(count: Int?, isCollected: Bool) {
         configureActionButton(
             favoriteButtonNode,
-            systemImageName: isCollected ? "star.fill" : "star",
+            systemImageName: "circle",
             accessibilityLabel: "收藏",
             count: count,
-            color: Self.favoriteActionColor(isCollected: isCollected)
+            color: Self.favoriteActionColor(isCollected: isCollected),
+            customImage: NodeSeekIcon.star.image(
+                pointSize: PostDetailContentLayout.reactionSymbolPointSize,
+                filled: isCollected
+            )
         )
     }
 

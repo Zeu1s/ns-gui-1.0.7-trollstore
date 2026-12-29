@@ -285,7 +285,12 @@ final class PostTextureListView: UIView {
         guard items.indices.contains(index) else { return }
         let existing = items[index]
         guard existing.isVisited != isVisited else { return }
-        items[index] = PostListItem(post: existing.post, isVisited: isVisited)
+        items[index] = PostListItem(
+            post: existing.post,
+            isVisited: isVisited,
+            viewCountIsKnown: existing.viewCountIsKnown,
+            replyCountIsKnown: existing.replyCountIsKnown
+        )
         tableNode.reloadRows(at: [IndexPath(row: index, section: 0)], with: .none)
     }
 

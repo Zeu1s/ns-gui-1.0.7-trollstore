@@ -103,6 +103,9 @@ final class RecentVisitedPostsViewController: UIViewController {
 
     private func clearAllRecords() {
         visitedStore.clearAll()
+        // 作废在途补抓，避免清空后旧结果又把行刷回来。
+        metadataRefreshGeneration += 1
+        resolvedPostSummaries.removeAll()
         records.removeAll()
         hasMoreRecords = false
         listView.setItems([])
@@ -146,18 +149,27 @@ final class RecentVisitedPostsViewController: UIViewController {
             id: record.postID,
             title: record.title,
             url: record.url,
-            authorName: resolvedAuthorName.isEmpty ? "最近浏览" : resolvedAuthorName,
+            // 作者未补到就留空，不再拿「最近浏览」占位冒充作者名；
+            // 头像位常显占位，补到前后不跳版。
+            authorName: resolvedAuthorName,
             // 板块优先用落盘值，打开即显示，不等逐帖补抓。
             nodeName: record.nodeName ?? resolvedSummary?.nodeName,
             replyCount: max(resolvedSummary?.replyCount ?? 0, record.replyCount),
             viewCount: max(resolvedSummary?.viewCount ?? 0, record.viewCount),
             lastActivityText: "浏览于 \(relativeDate)",
             avatarURL: resolvedSummary?.avatarURL ?? record.avatarURL,
-            authorProfileURL: resolvedSummary?.authorProfileURL,
+            // 主页链接优先落盘值，等级徽章打开即查，不等补抓。
+            authorProfileURL: record.authorProfileURL ?? resolvedSummary?.authorProfileURL,
             authorBadgeTexts: resolvedSummary?.authorBadgeTexts ?? []
         )
         // 历史记录使用首页同一张帖子卡片，但不额外将标题置灰。
-        return PostListItem(post: post, isVisited: false)
+        // 存量记录计数为 0 的分不清真假，未补到显示「–」。
+        return PostListItem(
+            post: post,
+            isVisited: false,
+            viewCountIsKnown: post.viewCount > 0,
+            replyCountIsKnown: post.replyCount > 0
+        )
     }
 
     private func updateEmptyState() {
@@ -166,19 +178,38 @@ final class RecentVisitedPostsViewController: UIViewController {
         navigationItem.rightBarButtonItem?.isEnabled = !isEmpty
     }
 
+    /// 记录是否还缺行显示需要的元数据（落盘值与已补抓值合并后看）。
+    /// 已补抓过仍缺的（详情本身没给）不再反复抓。
+    private func needsMetadata(_ record: VisitedPostRecord) -> Bool {
+        if resolvedPostSummaries[record.postID] != nil {
+            return false
+        }
+        let authorMissing = record.authorName?
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        return record.avatarURL == nil
+            || record.nodeName == nil
+            || authorMissing
+            || record.authorProfileURL == nil
+            || record.viewCount == 0
+    }
+
     private func refreshPostMetadata(for candidates: [VisitedPostRecord]) {
+        // 代次先递增再白拿缓存：此前白拿捕获旧代次、随后补抓递增代次，
+        // 白拿结果回来时验代次必失败，等于这条路径只要有待补记录就白跑。
+        metadataRefreshGeneration += 1
+        let generation = metadataRefreshGeneration
+
         // 板块名和头像一样要逐帖抓详情才有，但首页/分类列表早就把 nodeName
         // 解析进 PostSummaryResolver 的缓存了。先白拿一遍缓存：不花任何请求，
         // 从列表点进过的帖子立刻就能显示板块。
-        applyCachedSummaries(for: candidates)
+        applyCachedSummaries(for: candidates, generation: generation)
 
-        // 只补真正缺头像或板块的记录。此前整页 30 条无条件重打，而元数据早就
+        // 只补真正缺元数据的记录。此前整页 30 条无条件重打，而元数据早就
         // 写回了 visitedStore，等于每次进历史页都把同一批帖子再轰一遍。
-        // 补齐后写回落盘，同一帖只补一次。
-        let pending = candidates.filter { $0.avatarURL == nil || $0.nodeName == nil }
+        // 补齐后写回落盘，同一帖只补一次。存量记录缺作者/主页链接/计数的
+        // 也在这里逐条补齐落盘（主页链接补齐后等级徽章才有得查）。
+        let pending = candidates.filter { needsMetadata($0) }
         guard pending.isEmpty == false else { return }
-        metadataRefreshGeneration += 1
-        let generation = metadataRefreshGeneration
         Task { [weak self] in
             var summaries: [String: PostSummary] = [:]
             var start = 0
@@ -224,7 +255,8 @@ final class RecentVisitedPostsViewController: UIViewController {
                     viewCount: max(summary.viewCount, record.viewCount),
                     replyCount: max(summary.replyCount, record.replyCount),
                     nodeName: summary.nodeName ?? record.nodeName,
-                    authorName: summary.authorName.isEmpty ? record.authorName : summary.authorName
+                    authorName: summary.authorName.isEmpty ? record.authorName : summary.authorName,
+                    authorProfileURL: summary.authorProfileURL ?? record.authorProfileURL
                 )
             }
             guard refreshedRecords != self.records else { return }
@@ -236,8 +268,7 @@ final class RecentVisitedPostsViewController: UIViewController {
     }
 
     /// 只读 PostSummaryResolver 已有缓存，不发任何请求。
-    private func applyCachedSummaries(for candidates: [VisitedPostRecord]) {
-        let generation = metadataRefreshGeneration
+    private func applyCachedSummaries(for candidates: [VisitedPostRecord], generation: Int) {
         Task { [weak self] in
             guard let self else { return }
             var filled: [String: PostSummary] = [:]
@@ -245,7 +276,14 @@ final class RecentVisitedPostsViewController: UIViewController {
                 guard let summary = await PostSummaryResolver.shared.summary(for: record.postID) else {
                     continue
                 }
-                if summary.nodeName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+                // 任一字段能补上行显示就用，不再只认板块名。
+                let useful = summary.nodeName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    || summary.authorName.isEmpty == false
+                    || summary.avatarURL != nil
+                    || summary.authorProfileURL != nil
+                    || summary.viewCount > 0
+                    || summary.replyCount > 0
+                if useful {
                     filled[record.postID] = summary
                 }
             }
@@ -254,10 +292,12 @@ final class RecentVisitedPostsViewController: UIViewController {
             self.resolvedPostSummaries.merge(filled) { existing, new in
                 existing.nodeName?.isEmpty == false ? existing : new
             }
-            // 白拿到的板块/作者顺手落盘，下次打开（含冷启动）直接显示。
+            // 白拿到的板块/作者/头像/主页链接顺手落盘，下次打开（含冷启动）直接显示。
             let enriched = self.records.compactMap { record -> VisitedPostRecord? in
                 guard let summary = filled[record.postID],
-                      record.nodeName == nil || record.authorName == nil else { return nil }
+                      record.nodeName == nil || record.authorName == nil
+                        || record.avatarURL == nil || record.authorProfileURL == nil
+                        || record.viewCount == 0 || record.replyCount == 0 else { return nil }
                 return VisitedPostRecord(
                     postID: record.postID,
                     title: record.title,
@@ -267,7 +307,8 @@ final class RecentVisitedPostsViewController: UIViewController {
                     viewCount: max(record.viewCount, summary.viewCount),
                     replyCount: max(record.replyCount, summary.replyCount),
                     nodeName: record.nodeName ?? summary.nodeName,
-                    authorName: record.authorName ?? (summary.authorName.isEmpty ? nil : summary.authorName)
+                    authorName: record.authorName ?? (summary.authorName.isEmpty ? nil : summary.authorName),
+                    authorProfileURL: record.authorProfileURL ?? summary.authorProfileURL
                 )
             }
             if enriched.isEmpty == false {

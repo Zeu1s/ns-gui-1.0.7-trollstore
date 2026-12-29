@@ -76,6 +76,29 @@ enum NodeSeekUserIDResolver {
     }
 }
 
+/// 作者头衔徽章：显示文字 + 站点原始 `class` 属性。
+/// 配色按 class 里的 token（如 `role-admin`、`is-poster`）还原站点 CSS，
+/// 只存文字会丢掉配色依据；`className` 为空表示来源没有类名（手工构造/旧调用）。
+/// 实现字符串字面量是为了兼容既有 `["已停用"]` 这类只给文字的调用点。
+nonisolated struct AuthorBadge: Equatable, Sendable, ExpressibleByStringLiteral {
+    let text: String
+    let className: String
+
+    init(text: String, className: String = "") {
+        self.text = text
+        self.className = className
+    }
+
+    init(stringLiteral value: String) {
+        self.init(text: value)
+    }
+
+    /// class 属性里是否含某个完整 token（避免 `role-admin` 误匹配子串）。
+    func hasClass(_ token: String) -> Bool {
+        className.split(whereSeparator: { $0.isWhitespace }).contains { $0 == token }
+    }
+}
+
 nonisolated struct PostSummary: Equatable, Sendable {
     let id: String
     let title: String
@@ -152,7 +175,9 @@ nonisolated struct PostDetail: Equatable, Sendable {
     let authorName: String
     let avatarURL: URL?
     let authorProfileURL: URL?
-    let authorBadgeTexts: [String]
+    let authorBadges: [AuthorBadge]
+    /// 兼容旧调用点的纯文字视图（列表摘要等只需要文字的地方）。
+    var authorBadgeTexts: [String] { authorBadges.map(\.text) }
     let metadataText: String?
     let contentHTML: String
     let signatureHTML: String?
@@ -187,7 +212,7 @@ nonisolated struct PostDetail: Equatable, Sendable {
         authorName: String,
         avatarURL: URL?,
         authorProfileURL: URL? = nil,
-        authorBadgeTexts: [String] = [],
+        authorBadges: [AuthorBadge] = [],
         metadataText: String?,
         contentHTML: String,
         signatureHTML: String? = nil,
@@ -215,7 +240,7 @@ nonisolated struct PostDetail: Equatable, Sendable {
         self.authorName = authorName
         self.avatarURL = avatarURL
         self.authorProfileURL = authorProfileURL
-        self.authorBadgeTexts = authorBadgeTexts
+        self.authorBadges = authorBadges
         self.metadataText = metadataText
         self.contentHTML = contentHTML
         self.signatureHTML = signatureHTML
@@ -246,7 +271,7 @@ nonisolated struct PostDetail: Equatable, Sendable {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,
@@ -274,6 +299,7 @@ nonisolated struct PostDetail: Equatable, Sendable {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,
@@ -302,6 +328,7 @@ nonisolated struct PostDetail: Equatable, Sendable {
             authorName: authorName,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
+            authorBadges: authorBadges,
             metadataText: metadataText,
             contentHTML: contentHTML,
             signatureHTML: signatureHTML,
@@ -520,7 +547,9 @@ nonisolated struct Comment: Equatable, Sendable {
     let isPoster: Bool
     let avatarURL: URL?
     let authorProfileURL: URL?
-    let authorBadgeTexts: [String]
+    let authorBadges: [AuthorBadge]
+    /// 兼容旧调用点的纯文字视图（引用卡片等只需要文字的地方）。
+    var authorBadgeTexts: [String] { authorBadges.map(\.text) }
     let floorText: String?
     let createdAtText: String?
     let createdAtTitleText: String?
@@ -548,7 +577,7 @@ nonisolated struct Comment: Equatable, Sendable {
         isPoster: Bool = false,
         avatarURL: URL?,
         authorProfileURL: URL? = nil,
-        authorBadgeTexts: [String] = [],
+        authorBadges: [AuthorBadge] = [],
         floorText: String?,
         createdAtText: String?,
         createdAtTitleText: String? = nil,
@@ -571,7 +600,7 @@ nonisolated struct Comment: Equatable, Sendable {
         self.isPoster = isPoster
         self.avatarURL = avatarURL
         self.authorProfileURL = authorProfileURL
-        self.authorBadgeTexts = authorBadgeTexts
+        self.authorBadges = authorBadges
         self.floorText = floorText
         self.createdAtText = createdAtText
         self.createdAtTitleText = createdAtTitleText
@@ -602,7 +631,7 @@ nonisolated struct Comment: Equatable, Sendable {
             isPoster: isPoster,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             floorText: floorText,
             createdAtText: createdAtText,
             createdAtTitleText: createdAtTitleText,
@@ -629,7 +658,7 @@ nonisolated struct Comment: Equatable, Sendable {
             isPoster: isPoster,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             floorText: floorText,
             createdAtText: createdAtText,
             createdAtTitleText: createdAtTitleText,
@@ -656,7 +685,7 @@ nonisolated struct Comment: Equatable, Sendable {
             isPoster: isPoster,
             avatarURL: avatarURL,
             authorProfileURL: authorProfileURL,
-            authorBadgeTexts: authorBadgeTexts,
+            authorBadges: authorBadges,
             floorText: floorText,
             createdAtText: createdAtText,
             createdAtTitleText: createdAtTitleText,

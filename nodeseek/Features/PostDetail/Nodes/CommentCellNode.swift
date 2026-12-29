@@ -328,8 +328,8 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
     }
 
     private let authorButtonNode = ASButtonNode()
-    private let posterBadgeNode = ASButtonNode()
-    private let authorBadgeNodes: [ASButtonNode]
+    private let authorBadges: [AuthorBadge]
+    private let authorBadgeNodes: [AuthorBadgeNode]
     private let levelDaysBadgeNode = ASButtonNode()
     private var userInfoObserver: NSObjectProtocol?
     private let timeNode = ASTextNode()
@@ -416,7 +416,13 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         self.onQuoteTapped = onQuoteTapped
         self.onReplyReferenceTapped = onReplyReferenceTapped
         self.onTextLayoutInvalidated = onTextLayoutInvalidated
-        self.authorBadgeNodes = comment.authorBadgeTexts.map { Self.makeAuthorBadgeNode(text: $0) }
+        var badges = comment.authorBadges
+        if comment.isPoster,
+           badges.contains(where: { $0.hasClass("is-poster") || $0.text == "楼主" }) == false {
+            badges.insert(AuthorBadge(text: "楼主", className: "is-poster"), at: 0)
+        }
+        self.authorBadges = badges
+        self.authorBadgeNodes = badges.map { AuthorBadgeStyle.makeNode(badge: $0) }
         self.bodyNodes = DetailContentBlockNodeFactory.makeNodes(
             from: renderedBody ?? [],
             onImageTapped: onImageTapped,
@@ -475,7 +481,6 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
 
     override func layoutSpecThatFits(_ constrainedSize: ASSizeRange) -> ASLayoutSpec {
         authorButtonNode.style.flexShrink = 1
-        posterBadgeNode.style.flexShrink = 0
         authorBadgeNodes.forEach { $0.style.flexShrink = 0 }
         levelDaysBadgeNode.style.flexShrink = 0
         timeNode.style.flexShrink = 1
@@ -495,9 +500,6 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         var identityChildren: [ASLayoutElement] = []
         if hasDisplayableAuthor {
             identityChildren.append(authorButtonNode)
-        }
-        if comment.isPoster {
-            identityChildren.append(posterBadgeNode)
         }
         identityChildren.append(contentsOf: authorBadgeNodes)
         if levelDaysBadgeNode.isHidden == false {
@@ -599,26 +601,9 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         )
         authorButtonNode.accessibilityLabel = "查看 \(AuthorDisplayPolicy.displayName(from: comment.authorName) ?? "作者") 的主页"
 
-        posterBadgeNode.setAttributedTitle(
-            NSAttributedString(
-            string: "楼主",
-            attributes: [
-                .font: AppTypography.commentBadgeFont(),
-                .foregroundColor: UIColor.white
-            ]
-            ),
-            for: .normal
-        )
-        posterBadgeNode.contentEdgeInsets = UIEdgeInsets(
-            top: AppDisplayScaleSettings.scaled(2),
-            left: AppDisplayScaleSettings.scaled(5),
-            bottom: AppDisplayScaleSettings.scaled(2),
-            right: AppDisplayScaleSettings.scaled(5)
-        )
-        posterBadgeNode.backgroundColor = .systemTeal
-        posterBadgeNode.cornerRadius = AppDisplayScaleSettings.scaled(4)
-        posterBadgeNode.isUserInteractionEnabled = false
-        posterBadgeNode.accessibilityLabel = "楼主"
+        for (node, badge) in zip(authorBadgeNodes, authorBadges) {
+            AuthorBadgeStyle.apply(to: node, badge: badge)
+        }
 
         configureLevelDaysBadge()
         configureReplyReference()
@@ -652,9 +637,9 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         configureLikeActionButton(count: comment.likeCount, isClicked: comment.isLikeClicked)
         configureChickenLegActionButton(count: comment.chickenLegCount, isClicked: comment.isChickenLegClicked)
         configureOpposeActionButton(count: comment.opposeCount, isClicked: comment.isOpposeClicked)
-        configureActionButton(replyButtonNode, systemImageName: "arrowshape.turn.up.left", accessibilityLabel: "回复评论")
-        configureActionButton(quoteButtonNode, systemImageName: "quote.bubble", accessibilityLabel: "引用评论")
-        configureActionButton(editButtonNode, systemImageName: "square.and.pencil", accessibilityLabel: "编辑评论")
+        configureActionButton(replyButtonNode, systemImageName: "circle", accessibilityLabel: "回复评论", customImage: NodeSeekIcon.comments.image(pointSize: PostDetailContentLayout.reactionSymbolPointSize))
+        configureActionButton(quoteButtonNode, systemImageName: "circle", accessibilityLabel: "引用评论", customImage: NodeSeekIcon.quote.image(pointSize: PostDetailContentLayout.reactionSymbolPointSize))
+        configureActionButton(editButtonNode, systemImageName: "circle", accessibilityLabel: "编辑评论", customImage: NodeSeekIcon.edit.image(pointSize: PostDetailContentLayout.reactionSymbolPointSize))
     }
 
     /// 楼层行的时间：创建时间后面接站方记录的编辑时间。
@@ -794,34 +779,6 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         view.addInteraction(UIContextMenuInteraction(delegate: self))
     }
 
-    private static func makeAuthorBadgeNode(text: String) -> ASButtonNode {
-        let node = ASButtonNode()
-        let font = AppTypography.commentBadgeFont()
-        let style = CommentAuthorBadgeStyle.style(for: text)
-        node.setAttributedTitle(
-            NSAttributedString(
-                string: text,
-                attributes: [
-                    .font: font,
-                    .foregroundColor: UIColor.white
-                ]
-            ),
-            for: .normal
-        )
-        node.contentEdgeInsets = UIEdgeInsets(
-            top: AppDisplayScaleSettings.scaled(2),
-            left: AppDisplayScaleSettings.scaled(5),
-            bottom: AppDisplayScaleSettings.scaled(2),
-            right: AppDisplayScaleSettings.scaled(5)
-        )
-        node.cornerRadius = style.cornerRadius
-        node.backgroundColor = style.backgroundColor
-        node.borderWidth = 0
-        node.isUserInteractionEnabled = false
-        node.accessibilityLabel = text
-        return node
-    }
-
     private func makeFooterActionStack() -> ASLayoutSpec {
         let spacer = ASLayoutSpec()
         spacer.style.flexGrow = 1
@@ -914,20 +871,28 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
     private func configureLikeActionButton(count: Int?, isClicked: Bool) {
         configureActionButton(
             likeButtonNode,
-            systemImageName: isClicked ? "hand.thumbsup.fill" : "hand.thumbsup",
+            systemImageName: "circle",
             accessibilityLabel: "点赞",
             count: count,
-            color: Self.likeActionColor(isClicked: isClicked)
+            color: Self.likeActionColor(isClicked: isClicked),
+            customImage: NodeSeekIcon.thumbsUp.image(
+                pointSize: PostDetailContentLayout.reactionSymbolPointSize,
+                filled: isClicked
+            )
         )
     }
 
     private func configureOpposeActionButton(count: Int?, isClicked: Bool) {
         configureActionButton(
             opposeButtonNode,
-            systemImageName: isClicked ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+            systemImageName: "circle",
             accessibilityLabel: "反对",
             count: count,
-            color: Self.opposeActionColor(isClicked: isClicked)
+            color: Self.opposeActionColor(isClicked: isClicked),
+            customImage: NodeSeekIcon.thumbsDown.image(
+                pointSize: PostDetailContentLayout.reactionSymbolPointSize,
+                filled: isClicked
+            )
         )
     }
 
@@ -991,7 +956,11 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
     }
 
     var debugPosterBadgeAttributedText: NSAttributedString? {
-        comment.isPoster ? posterBadgeNode.attributedTitle(for: .normal) : nil
+        guard comment.isPoster,
+              let index = authorBadges.firstIndex(where: { $0.hasClass("is-poster") || $0.text == "楼主" }) else {
+            return nil
+        }
+        return authorBadgeNodes[index].attributedTitle(for: .normal)
     }
 
     var debugAuthorBadgeTexts: [String] {
@@ -1016,9 +985,6 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
         var parts: [String] = []
         if let authorName = AuthorDisplayPolicy.displayName(from: comment.authorName) {
             parts.append(authorName)
-        }
-        if comment.isPoster {
-            parts.append(posterBadgeNode.attributedTitle(for: .normal)?.string ?? "")
         }
         parts.append(contentsOf: debugAuthorBadgeTexts)
         if let levelBadgeText = levelDaysBadgeNode.attributedTitle(for: .normal)?.string,
@@ -1152,27 +1118,278 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
     }
 }
 
-enum CommentAuthorBadgeStyle {
+/// 作者头衔徽章样式：按站点 CSS 原表还原（append.css / style-*.css 抓取，见 ns-site-badges-icons.md）。
+/// 站点无深色模式变体：固定色在两模式同值；只有未知类名的默认徽章跟随系统文字色，
+/// 对应站点的 `border/color: var(--text-color)`，暗黑下自动变浅。
+/// 渐变底用 CAGradientLayer 子层（AuthorBadgeNode），不用背景图拉伸，避免渐变停靠点被压到两端。
+enum AuthorBadgeStyle {
     struct Style {
+        struct Gradient {
+            let colors: [UIColor]
+            let locations: [NSNumber]?
+            /// CSS linear-gradient 角度：0deg 朝上、顺时针。
+            let angleDegrees: CGFloat
+        }
+
+        let textColor: UIColor
         let backgroundColor: UIColor
+        let borderColor: UIColor
+        let borderWidth: CGFloat
         let cornerRadius: CGFloat
+        let gradient: Gradient?
+        let leftPadding: CGFloat
+        let rightPadding: CGFloat
+        let isBold: Bool
+        let showsRecyclePrefix: Bool
     }
 
-    static func style(for text: String) -> Style {
-        let value = text.lowercased()
-        if value.contains("ai") {
-            return Style(backgroundColor: .systemPurple, cornerRadius: 4)
+    static func style(for badge: AuthorBadge) -> Style {
+        // 楼主：.nsk-content-meta-info .is-poster 青色描边、透明底。
+        if badge.hasClass("is-poster") {
+            return outline(color: hex(0x00EAFF))
         }
-        if value.contains("lv") || value.contains("等级") || value.contains("level") {
-            return Style(backgroundColor: .systemPink, cornerRadius: 4)
+        if badge.hasClass("role-admin") {
+            return filled(background: hex(0x2EA44F), text: hex(0xFAFAFA))
         }
-        if value.contains("管理") || value.contains("admin") {
-            return Style(backgroundColor: .systemRed, cornerRadius: 4)
+        if badge.hasClass("role-dev") {
+            return gradient(
+                colors: [hex(0xEF00FF), hex(0x001FFF)],
+                locations: nil,
+                angleDegrees: 45,
+                border: hex(0x920F9B),
+                text: hex(0xFAFAFA)
+            )
         }
-        if value.contains("好友") || value.contains("关注") {
-            return Style(backgroundColor: .systemGreen, cornerRadius: 4)
+        // 站点类名拼写就是 creater（非 creator），勿改。
+        if badge.hasClass("role-creater") {
+            return filled(background: hex(0x222222), text: hex(0xFAFAFA))
         }
-        return Style(backgroundColor: .systemIndigo, cornerRadius: 4)
+        if badge.hasClass("role-provider") || badge.hasClass("role-ai-service") || badge.hasClass("role-isp-service") {
+            return filled(background: hex(0xFBD38D), text: hex(0xC05621))
+        }
+        if badge.hasClass("role-agency") {
+            return filled(background: hex(0xBB551D), text: .white)
+        }
+        if badge.hasClass("role-partner") {
+            return filled(background: hex(0x338FC6), text: .white)
+        }
+        if badge.hasClass("role-channel-owner") || badge.hasClass("role-blog-owner") {
+            return filled(background: hex(0x00A7FF), text: .white)
+        }
+        if badge.hasClass("role-fraud") || badge.hasClass("role-banned") || badge.hasClass("role-suspend") {
+            return outline(color: hex(0xD74C4C))
+        }
+        if badge.hasClass("role-arrange") {
+            return gradient(
+                colors: [hex(0x4158D0), hex(0xC850C0), hex(0xFFCC70)],
+                locations: [0, 0.46, 1],
+                angleDegrees: 43,
+                border: hex(0xFFCC70),
+                text: .white
+            )
+        }
+        if badge.hasClass("role-recycler") {
+            // 胶囊圆角、无描边、加粗，♻ 前缀在 apply 里拼进富文本。
+            return Style(
+                textColor: .white,
+                backgroundColor: .clear,
+                borderColor: .clear,
+                borderWidth: 0,
+                cornerRadius: 25,
+                gradient: Style.Gradient(
+                    colors: [hex(0x3E4E3E), hex(0x2F3A2F)],
+                    locations: nil,
+                    angleDegrees: 135
+                ),
+                // 站点 padding-left:26 是给绝对定位的 ♻ 留位；这里 ♻ 内联，
+                // 左内边距取其 left:6，右取 padding-right:10。
+                leftPadding: 6,
+                rightPadding: 10,
+                isBold: true,
+                showsRecyclePrefix: true
+            )
+        }
+        if badge.hasClass("read-only") {
+            return outline(color: hex(0xC71E1E))
+        }
+        // 未知类名（含 role-abandon 已停用、等级类）：.role-tag 基础样式，文字色描边、透明底。
+        return outline(color: .label)
+    }
+
+    static func makeNode(badge: AuthorBadge) -> AuthorBadgeNode {
+        let node = AuthorBadgeNode()
+        apply(to: node, badge: badge)
+        return node
+    }
+
+    /// 主题切换时会被 configureText 重调：默认徽章的描边是 CGColor，
+    /// 不会随 trait 自动更新，必须按当前外观重新解析。
+    static func apply(to node: AuthorBadgeNode, badge: AuthorBadge) {
+        let style = style(for: badge)
+        let baseFont = AppTypography.commentBadgeFont()
+        let font = style.isBold
+            ? UIFont.systemFont(ofSize: baseFont.pointSize, weight: .bold)
+            : baseFont
+        let title = NSMutableAttributedString()
+        if style.showsRecyclePrefix {
+            // 站点 .role-recycler span:before 的 ♻：绿色 #76ff03、透明度 .7、字号比正文大。
+            title.append(NSAttributedString(
+                string: "♻ ",
+                attributes: [
+                    .font: UIFont.systemFont(ofSize: font.pointSize + 5, weight: .bold),
+                    .foregroundColor: hex(0x76FF03).withAlphaComponent(0.7)
+                ]
+            ))
+        }
+        title.append(NSAttributedString(
+            string: badge.text,
+            attributes: [
+                .font: font,
+                .foregroundColor: style.textColor
+            ]
+        ))
+        node.setAttributedTitle(title, for: .normal)
+        node.contentEdgeInsets = UIEdgeInsets(
+            top: AppDisplayScaleSettings.scaled(2),
+            left: AppDisplayScaleSettings.scaled(style.leftPadding),
+            bottom: AppDisplayScaleSettings.scaled(2),
+            right: AppDisplayScaleSettings.scaled(style.rightPadding)
+        )
+        node.cornerRadius = AppDisplayScaleSettings.scaled(style.cornerRadius)
+        node.backgroundColor = style.backgroundColor
+        node.borderWidth = style.borderWidth
+        node.borderColor = style.borderColor.cgColor
+        node.clipsToBounds = true
+        if let gradient = style.gradient {
+            node.setGradient(gradient)
+        } else {
+            node.clearGradient()
+        }
+        node.isUserInteractionEnabled = false
+        node.accessibilityLabel = badge.text
+    }
+
+    // MARK: - 样式构造（圆角 3、左右内边距 3 为站点 .role-tag 基础值）
+
+    private static func outline(color: UIColor) -> Style {
+        Style(
+            textColor: color,
+            backgroundColor: .clear,
+            borderColor: color,
+            borderWidth: 1,
+            cornerRadius: 3,
+            gradient: nil,
+            leftPadding: 3,
+            rightPadding: 3,
+            isBold: false,
+            showsRecyclePrefix: false
+        )
+    }
+
+    private static func filled(background: UIColor, text: UIColor) -> Style {
+        Style(
+            textColor: text,
+            backgroundColor: background,
+            borderColor: background,
+            borderWidth: 1,
+            cornerRadius: 3,
+            gradient: nil,
+            leftPadding: 3,
+            rightPadding: 3,
+            isBold: false,
+            showsRecyclePrefix: false
+        )
+    }
+
+    private static func gradient(
+        colors: [UIColor],
+        locations: [NSNumber]?,
+        angleDegrees: CGFloat,
+        border: UIColor,
+        text: UIColor
+    ) -> Style {
+        Style(
+            textColor: text,
+            backgroundColor: .clear,
+            borderColor: border,
+            borderWidth: 1,
+            cornerRadius: 3,
+            gradient: Style.Gradient(colors: colors, locations: locations, angleDegrees: angleDegrees),
+            leftPadding: 3,
+            rightPadding: 3,
+            isBold: false,
+            showsRecyclePrefix: false
+        )
+    }
+
+    private static func hex(_ value: UInt32) -> UIColor {
+        UIColor(
+            red: CGFloat((value >> 16) & 0xFF) / 255,
+            green: CGFloat((value >> 8) & 0xFF) / 255,
+            blue: CGFloat(value & 0xFF) / 255,
+            alpha: 1
+        )
+    }
+}
+
+/// 带渐变底的徽章节点：CAGradientLayer 作为最底层子层随 bounds 拉伸，
+/// 内缩一个描边宽，避免渐变盖住描边。纯色/透明底时不建渐变层。
+final class AuthorBadgeNode: ASButtonNode {
+    private var gradientLayer: CAGradientLayer?
+    private var gradientSpec: AuthorBadgeStyle.Style.Gradient?
+
+    func setGradient(_ gradient: AuthorBadgeStyle.Style.Gradient) {
+        gradientSpec = gradient
+        applyGradientLayer()
+    }
+
+    func clearGradient() {
+        gradientSpec = nil
+        gradientLayer?.removeFromSuperlayer()
+        gradientLayer = nil
+    }
+
+    override func didLoad() {
+        super.didLoad()
+        applyGradientLayer()
+    }
+
+    override func layout() {
+        super.layout()
+        layoutGradientLayer()
+    }
+
+    private func applyGradientLayer() {
+        // 未加载时只记规格，didLoad 后再建层，避免提前触碰 layer 强制加载。
+        guard let gradientSpec, isNodeLoaded else { return }
+        let gradientLayer = self.gradientLayer ?? CAGradientLayer()
+        gradientLayer.colors = gradientSpec.colors.map { $0.cgColor }
+        gradientLayer.locations = gradientSpec.locations
+        let points = Self.gradientPoints(angleDegrees: gradientSpec.angleDegrees)
+        gradientLayer.startPoint = points.start
+        gradientLayer.endPoint = points.end
+        if gradientLayer.superlayer == nil {
+            layer.insertSublayer(gradientLayer, at: 0)
+        }
+        self.gradientLayer = gradientLayer
+        layoutGradientLayer()
+    }
+
+    private func layoutGradientLayer() {
+        guard let gradientLayer else { return }
+        gradientLayer.frame = bounds.insetBy(dx: borderWidth, dy: borderWidth)
+        gradientLayer.cornerRadius = max(cornerRadius - borderWidth, 0)
+    }
+
+    /// CSS 角度（0deg 朝上、顺时针）换算为图层单位坐标（y 向下）的起止点。
+    private static func gradientPoints(angleDegrees: CGFloat) -> (start: CGPoint, end: CGPoint) {
+        let radians = angleDegrees * .pi / 180
+        let dx = sin(radians) / 2
+        let dy = -cos(radians) / 2
+        return (
+            start: CGPoint(x: 0.5 - dx, y: 0.5 - dy),
+            end: CGPoint(x: 0.5 + dx, y: 0.5 + dy)
+        )
     }
 }
 

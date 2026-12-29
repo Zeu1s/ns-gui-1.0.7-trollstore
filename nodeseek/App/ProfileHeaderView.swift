@@ -119,13 +119,13 @@ final class ProfileHeaderView: UIView {
             ProfileMetric(
                 title: "等级",
                 value: "Lv \(userInfo.level)",
-                image: UIImage(systemName: "diamond"),
+                image: NodeSeekIcon.level.image(pointSize: 18),
                 onTap: isCurrentUser ? onLevelTapped : nil
             ),
             ProfileMetric(
                 title: "主题帖",
                 value: "\(userInfo.nPost)",
-                image: UIImage(systemName: "square.and.pencil"),
+                image: NodeSeekIcon.edit.image(pointSize: 18),
                 onTap: onDiscussionsTapped
             ),
             ProfileMetric(
@@ -138,26 +138,26 @@ final class ProfileHeaderView: UIView {
             ProfileMetric(
                 title: "评论数",
                 value: "\(userInfo.nComment)",
-                image: UIImage(systemName: "text.bubble"),
+                image: NodeSeekIcon.comments.image(pointSize: 18),
                 onTap: onCommentsTapped
             ),
             ProfileMetric(
                 title: "星辰",
                 value: "\(userInfo.stardust)",
-                image: UIImage(systemName: "wallet.pass"),
+                image: NodeSeekIcon.stardust.image(pointSize: 18),
                 onTap: onStardustTapped
             ),
             ProfileMetric(
                 title: "粉丝",
                 value: "\(userInfo.fans)",
-                image: UIImage(systemName: "dot.radiowaves.left.and.right"),
+                image: NodeSeekIcon.concern.image(pointSize: 18),
                 onTap: onFansTapped
             ),
             // 关注数一直在接口返回里（`follows`），只是从没被引用过。
             ProfileMetric(
                 title: "关注",
                 value: "\(userInfo.follows)",
-                image: UIImage(systemName: "person.badge.plus"),
+                image: NodeSeekIcon.personalCollection.image(pointSize: 18),
                 onTap: onFollowsTapped
             )
         ])
@@ -397,18 +397,18 @@ final class ProfileHeaderView: UIView {
     }
 
     private static let placeholderMetrics: [ProfileMetric] = [
-        ProfileMetric(title: "等级", value: "-", image: UIImage(systemName: "diamond")),
-        ProfileMetric(title: "主题帖", value: "-", image: UIImage(systemName: "square.and.pencil")),
+        ProfileMetric(title: "等级", value: "-", image: NodeSeekIcon.level.image(pointSize: 18)),
+        ProfileMetric(title: "主题帖", value: "-", image: NodeSeekIcon.edit.image(pointSize: 18)),
         ProfileMetric(
             title: "鸡腿",
             value: "-",
             image: ReactionIconRenderer.chickenLeg(pointSize: 18),
             imageTintColor: .secondaryLabel
         ),
-        ProfileMetric(title: "评论数", value: "-", image: UIImage(systemName: "text.bubble")),
-        ProfileMetric(title: "星辰", value: "-", image: UIImage(systemName: "wallet.pass")),
-        ProfileMetric(title: "粉丝", value: "-", image: UIImage(systemName: "dot.radiowaves.left.and.right")),
-        ProfileMetric(title: "关注", value: "-", image: UIImage(systemName: "person.badge.plus"))
+        ProfileMetric(title: "评论数", value: "-", image: NodeSeekIcon.comments.image(pointSize: 18)),
+        ProfileMetric(title: "星辰", value: "-", image: NodeSeekIcon.stardust.image(pointSize: 18)),
+        ProfileMetric(title: "粉丝", value: "-", image: NodeSeekIcon.concern.image(pointSize: 18)),
+        ProfileMetric(title: "关注", value: "-", image: NodeSeekIcon.personalCollection.image(pointSize: 18))
     ]
 }
 

@@ -19,6 +19,9 @@ nonisolated struct VisitedPostRecord: Equatable, Sendable {
     /// 最近浏览每次打开都只能靠内存缓存或逐帖抓详情补，板块显示必然慢。
     let nodeName: String?
     let authorName: String?
+    /// 作者主页链接随记录落盘：等级徽章靠它查，没落盘时历史行永远没徽章，
+    /// 只能等逐帖补抓（且补抓条件不含它时根本不会补）。
+    let authorProfileURL: URL?
 
     init(
         postID: String,
@@ -29,7 +32,8 @@ nonisolated struct VisitedPostRecord: Equatable, Sendable {
         viewCount: Int = 0,
         replyCount: Int = 0,
         nodeName: String? = nil,
-        authorName: String? = nil
+        authorName: String? = nil,
+        authorProfileURL: URL? = nil
     ) {
         self.postID = postID
         self.title = title
@@ -40,12 +44,16 @@ nonisolated struct VisitedPostRecord: Equatable, Sendable {
         self.replyCount = replyCount
         self.nodeName = nodeName
         self.authorName = authorName
+        self.authorProfileURL = authorProfileURL
     }
 }
 
 nonisolated struct PostListItem: Equatable, Sendable {
     let post: PostSummary
     let isVisited: Bool
+    /// 计数是否已补到；未补到行上显示「–」而不是假 0（历史/收藏等来源）。
+    var viewCountIsKnown: Bool = true
+    var replyCountIsKnown: Bool = true
 }
 
 @MainActor
@@ -143,7 +151,8 @@ final class VisitedPostStore: VisitedPostStoreProtocol {
             viewCount: max(post.viewCount, existing?.viewCount ?? 0),
             replyCount: max(post.replyCount, existing?.replyCount ?? 0),
             nodeName: post.nodeName ?? existing?.nodeName,
-            authorName: incomingAuthor.isEmpty ? existing?.authorName : incomingAuthor
+            authorName: incomingAuthor.isEmpty ? existing?.authorName : incomingAuthor,
+            authorProfileURL: post.authorProfileURL ?? existing?.authorProfileURL
         )
 
         records.removeAll { $0.postID == record.postID }

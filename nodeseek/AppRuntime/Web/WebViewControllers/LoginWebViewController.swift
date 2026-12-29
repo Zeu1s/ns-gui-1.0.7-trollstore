@@ -14,6 +14,9 @@ final class LoginWebViewController: BaseWebViewController {
     /// 是否已看到站点登录页；只有看过登录页后跳回首页才判定为登录成功，
     /// 避免误关用户点注册/找回密码等站内跳转。
     private var sawLoginPage = false
+    /// 是否已判定登录成功（看过登录页后跳回首页）；手动关闭不算，
+    /// 只有成功才在关页后预取自己 readme，免得每次关登录页都强制刷账号。
+    private var didDetectLoginSuccess = false
     private var loginFormEnhanced = false
     private var prefillUsername: String?
     private var successPollTask: Task<Void, Never>?
@@ -158,6 +161,10 @@ final class LoginWebViewController: BaseWebViewController {
             await webViewContext.captureWebViewSession()
             NotificationCenter.default.post(name: .nodeSeekLoginSessionDidClose, object: nil)
             onClose()
+            if didDetectLoginSuccess {
+                // 会话已同步，登录成功后后台预取自己 readme 落盘，失败静默。
+                ProfileTabViewController.prefetchOwnReadmeAfterLogin()
+            }
             closeSelf()
         }
     }
@@ -211,6 +218,7 @@ final class LoginWebViewController: BaseWebViewController {
         let isHomeLanding = url.path.isEmpty || url.path == "/" || url.path == "/page-1"
         if sawLoginPage, isHomeLanding, NodeSeekSite.isNodeSeekHost(url) {
             AppLog.info(.account, "检测到登录成功跳回首页，自动关闭登录页")
+            didDetectLoginSuccess = true
             finishAndClose()
         }
     }

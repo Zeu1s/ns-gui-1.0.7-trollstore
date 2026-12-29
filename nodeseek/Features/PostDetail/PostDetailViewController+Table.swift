@@ -30,6 +30,18 @@ extension PostDetailViewController {
         return uid == commentUID
     }
 
+    /// 主楼是不是自己发的：与楼层编辑同一口径，拿当前登录 UID
+    /// 和主楼作者主页链接里的 UID 比对。这样从列表、搜索、通知等
+    /// 任何入口进自己帖子都能看到编辑按钮，不再只靠「我的 → 主题帖」
+    /// 经路由参数传进来的 showsDiscussionEditAction（该参数保留兼容）。
+    private func isCurrentUserPost(_ header: PostDetailHeaderContent) -> Bool {
+        guard let uid = currentAccountUID,
+              let authorUID = NodeSeekUserInfoStore.userID(from: header.authorProfileURL) else {
+            return false
+        }
+        return uid == authorUID
+    }
+
     private func threadedCommentRows() -> [(index: Int, depth: Int)] {
         if let cachedThreadedRows { return cachedThreadedRows }
         let result = comments.indices.map { (index: $0, depth: 0) }
@@ -213,7 +225,9 @@ extension PostDetailViewController: ASTableDataSource, ASTableDelegate {
                         self?.presentPostBodyCopySheet(for: content)
                     },
                     showsReplyActions: self?.showsReplyEntry == true,
-                    showsDiscussionEditAction: self?.showsDiscussionEditAction == true,
+                    // 路由参数（「我的 → 主题帖」旧入口）或详情页内比对出是自己帖子，任一成立就显示编辑。
+                    showsDiscussionEditAction: self?.showsDiscussionEditAction == true
+                        || self?.isCurrentUserPost(header) == true,
                     onTextLayoutInvalidated: {
                         self?.scheduleAttachmentLayoutRefresh()
                     },

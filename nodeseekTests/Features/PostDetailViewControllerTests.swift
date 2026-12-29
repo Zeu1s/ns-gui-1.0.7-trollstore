@@ -1407,6 +1407,10 @@ struct PostDetailViewControllerTests {
         )
 
         #expect(node.debugPosterBadgeAttributedText?.string == "楼主")
+        // 楼主与其它头衔同列：青色 #00eaff 描边（站点 .is-poster），不再是实心底。
+        #expect(node.debugAuthorBadgeTexts == ["楼主"])
+        #expect(node.debugAuthorBadgeBorderWidths == [1])
+        #expect(node.debugAuthorBadgeTitleColors == [UIColor(red: 0, green: 234 / 255, blue: 1, alpha: 1)])
     }
 
     @Test func commentCellShowsHotIconBeforeFloorNumber() {
@@ -1435,7 +1439,7 @@ struct PostDetailViewControllerTests {
             authorName: "hostlocmjj",
             isPoster: true,
             avatarURL: nil,
-            authorBadgeTexts: ["已停用"],
+            authorBadges: ["已停用"],
             floorText: "#326",
             createdAtText: "34min ago",
             contentHTML: "<p>评论</p>",
@@ -1463,7 +1467,7 @@ struct PostDetailViewControllerTests {
             id: "326",
             authorName: "hostlocmjj",
             avatarURL: nil,
-            authorBadgeTexts: ["已停用"],
+            authorBadges: [AuthorBadge(text: "已停用", className: "nsk-badge role-tag role-abandon")],
             floorText: "#326",
             createdAtText: "刚刚",
             contentHTML: "<p>评论</p>"
@@ -1476,8 +1480,9 @@ struct PostDetailViewControllerTests {
         )
 
         #expect(node.debugAuthorBadgeTexts == ["已停用"])
-        #expect(node.debugAuthorBadgeBorderWidths == [0])
-        #expect(node.debugAuthorBadgeTitleColors == [.white])
+        // role-abandon 站点无专属配色，走 .role-tag 基础样式：文字色描边、透明底。
+        #expect(node.debugAuthorBadgeBorderWidths == [1])
+        #expect(node.debugAuthorBadgeTitleColors == [.label])
     }
 
     @Test func commentCellUsesIconOnlyFooterActions() {
@@ -1909,7 +1914,7 @@ struct PostDetailViewControllerTests {
             anchorID: "15",
             authorName: "alpha",
             avatarURL: nil,
-            authorBadgeTexts: ["Lv.9"],
+            authorBadges: ["Lv.9"],
             floorText: "#15",
             createdAtText: nil,
             contentHTML: "<p>原楼的完整内容</p>"
@@ -1939,7 +1944,7 @@ struct PostDetailViewControllerTests {
             anchorID: "15",
             authorName: "alpha",
             avatarURL: nil,
-            authorBadgeTexts: ["Lv.9"],
+            authorBadges: ["Lv.9"],
             floorText: "#15",
             createdAtText: nil,
             contentHTML: "<p>原楼的完整内容</p>"
@@ -1968,7 +1973,7 @@ struct PostDetailViewControllerTests {
             anchorID: "15",
             authorName: "alpha",
             avatarURL: nil,
-            authorBadgeTexts: [],
+            authorBadges: [],
             floorText: "#15",
             createdAtText: nil,
             contentHTML: "<p><img src=\"https://example.com/1.png\"></p><p><img src=\"https://example.com/2.png\"></p>"
@@ -1997,7 +2002,7 @@ struct PostDetailViewControllerTests {
             anchorID: "15",
             authorName: "alpha",
             avatarURL: nil,
-            authorBadgeTexts: [],
+            authorBadges: [],
             floorText: nil,
             createdAtText: nil,
             contentHTML: "<p>\(longText)</p>"

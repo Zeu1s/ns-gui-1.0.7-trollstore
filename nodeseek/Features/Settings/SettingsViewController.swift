@@ -152,6 +152,7 @@ class SettingsViewController: UITableViewController {
     private enum AccountRow: Int, CaseIterable {
         case profile
         case systemSettings
+        case multiAccount
         case logout
     }
 
@@ -510,9 +511,18 @@ class SettingsViewController: UITableViewController {
             cell.textLabel?.text = "NodeSeek 系统设置"
             cell.detailTextLabel?.text = "安全、双因素验证、联系方式等"
             cell.detailTextLabel?.textColor = .secondaryLabel
-            cell.imageView?.image = UIImage(systemName: "gearshape")
+            cell.imageView?.image = NodeSeekIcon.settingTwo.image(pointSize: 20)
             cell.accessoryType = .disclosureIndicator
             cell.accessibilityIdentifier = "settings-nodeseek-system-cell"
+            return cell
+        case .multiAccount:
+            let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+            cell.textLabel?.text = "账号管理"
+            cell.detailTextLabel?.text = "添加、切换、退出或移除账号"
+            cell.detailTextLabel?.textColor = .secondaryLabel
+            cell.imageView?.image = NodeSeekIcon.user.image(pointSize: 20)
+            cell.accessoryType = .disclosureIndicator
+            cell.accessibilityIdentifier = "settings-multi-account-cell"
             return cell
         case .logout:
             return logoutCell(for: indexPath)
@@ -618,6 +628,8 @@ class SettingsViewController: UITableViewController {
                 NodeSeekSystemSettingsViewController(currentAccountStore: currentAccountStore),
                 animated: true
             )
+        case .multiAccount:
+            navigationController?.pushViewController(AccountManagementViewController(), animated: true)
         case .logout:
             confirmLogout()
         case .none:

@@ -226,6 +226,10 @@ final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
         editorTextView.onPickImage = { [weak self] in
             self?.pickImageForDiscussion()
         }
+        // 粘贴图片与回帖一致：转 JPEG 后走同一条 NodeImage 上传链路插 Markdown。
+        editorTextView.onPasteImage = { [weak self] image in
+            self?.uploadPastedImage(image) ?? false
+        }
         updateVisibilityButtonTitle()
         titleField.text = post.title
         loadEditorContent()
@@ -529,6 +533,30 @@ final class DiscussionEditViewController: UIViewController, UITextViewDelegate {
         let picker = PHPickerViewController(configuration: configuration)
         picker.delegate = self
         present(picker, animated: true)
+    }
+
+    /// 由输入框的粘贴操作触发；不能上传时保留默认粘贴行为（与回帖一致）。
+    private func uploadPastedImage(_ image: UIImage) -> Bool {
+        // 原文没读到时先别传：上传完插入的 Markdown 会被原文回填覆盖掉，
+        // 与 pickImageForDiscussion 同一守卫。
+        guard snapshot != nil else {
+            statusLabel.text = "原文还没读到，稍等一下再插图。"
+            return false
+        }
+        guard nodeImageAPIKeyStore.apiKey()?.isEmpty == false else {
+            presentNodeImageKeyInput()
+            return false
+        }
+        guard let data = image.jpegData(compressionQuality: 0.9) else {
+            statusLabel.text = "图片编码失败。"
+            return false
+        }
+        uploadImage(
+            data: data,
+            fileName: "nodeseek-paste-\(Int(Date().timeIntervalSince1970)).jpg",
+            mimeType: "image/jpeg"
+        )
+        return true
     }
 
     private func uploadImage(data: Data, fileName: String, mimeType: String) {

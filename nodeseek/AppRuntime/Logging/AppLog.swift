@@ -79,7 +79,7 @@ enum AppLog {
         // 同步落盘等于把磁盘延迟摊到业务线程上，错误一多就直接表现为卡顿。
         //
         // 真正"进程马上要没了"的那几处（未捕获异常、崩溃回调、看门狗报卡死、
-        // 上一次会话异常结束）仍然用 `important(...)` 同步落盘 ——
+        // 上一次会话异常结束）走 `critical(...)` 同步落盘且不受开关控制 ——
         // 异步写排在队列里，进程被杀时队列里剩下的正是最该看到的那几行。
         write(.error, type, message())
     }
@@ -140,6 +140,13 @@ enum AppLog {
         fileWriter.flush()
     }
 
+    /// 清理超过保留期的日志分段与崩溃文件。启动时调用一次，
+    /// 写入新分段时文件写入器也会顺带清理，长驻进程不用等下次启动。
+    /// 不受文件日志开关控制：开关关着时崩溃文件仍在产生，同样要过期清理。
+    nonisolated static func pruneExpiredFileLogs() {
+        fileWriter.pruneExpiredLogFiles()
+    }
+
     nonisolated static func elapsedMilliseconds(since startDate: Date) -> Int {
         max(0, Int(Date().timeIntervalSince(startDate) * 1_000))
     }
@@ -154,8 +161,25 @@ enum AppLog {
     }
     #endif
 
+    /// 同步落盘，但仍受文件日志开关控制：启动、场景切换、正常终止等
+    /// 普通生命周期行走这里，开关关着就不写文件。
     nonisolated static func important(_ level: AppLogLevel, _ type: AppLogType, _ message: @autoclosure () -> String) {
-        let text = message()
+        writeImmediately(level, type, message(), bypassesFileLoggingSwitch: false)
+    }
+
+    /// 同步落盘且不受文件日志开关控制，只许崩溃、未捕获异常、看门狗
+    /// 卡死、上一次会话异常结束这几类"出事证据"走这里。普通日志
+    /// （含 `important` 的生命周期行）关开关时一律不写，别往这里加。
+    nonisolated static func critical(_ level: AppLogLevel, _ type: AppLogType, _ message: @autoclosure () -> String) {
+        writeImmediately(level, type, message(), bypassesFileLoggingSwitch: true)
+    }
+
+    nonisolated private static func writeImmediately(
+        _ level: AppLogLevel,
+        _ type: AppLogType,
+        _ text: String,
+        bypassesFileLoggingSwitch: Bool
+    ) {
         MainThreadPhaseRecorder.shared.record("[\(type.rawValue)] \(text)")
         let stampedMessage = "\(messageTimestamp()) \(text)"
         let logger = loggers[type] ?? Logger(subsystem: subsystem, category: type.rawValue)
@@ -171,7 +195,12 @@ enum AppLog {
         case .error:
             logger.error("\(stampedMessage, privacy: .public)")
         }
-        fileWriter.writeImmediately(level: level, type: type, message: stampedMessage)
+        fileWriter.writeImmediately(
+            level: level,
+            type: type,
+            message: stampedMessage,
+            bypassesFileLoggingSwitch: bypassesFileLoggingSwitch
+        )
     }
 
     nonisolated private static func write(_ level: AppLogLevel, _ type: AppLogType, _ message: String) {
@@ -214,7 +243,7 @@ enum AppLog {
 
 private let nodeSeekUncaughtExceptionHandler: @convention(c) (NSException) -> Void = { exception in
     let stack = exception.callStackSymbols.prefix(12).joined(separator: " | ")
-    AppLog.important(.error, .runtime, "未捕获异常: name=\(exception.name.rawValue), reason=\(exception.reason ?? "无"), stack=\(stack)")
+    AppLog.critical(.error, .runtime, "未捕获异常: name=\(exception.name.rawValue), reason=\(exception.reason ?? "无"), stack=\(stack)")
 }
 
 private final class AppLogFileWriter: @unchecked Sendable {
@@ -222,6 +251,8 @@ private final class AppLogFileWriter: @unchecked Sendable {
     private static let segmentPrefix = "nodeseek-monitor-"
     private static let crashPrefix = "nodeseek-crash-"
     private static let segmentSuffix = ".log"
+    /// 日志保留期：分段与崩溃文件超过 30 天自动删除。
+    private static let retentionInterval: TimeInterval = 30 * 86_400
 
     private let queue = DispatchQueue(label: "com.nodeseek.app.log.file")
     nonisolated(unsafe) private var directoryOverride: URL?
@@ -233,10 +264,23 @@ private final class AppLogFileWriter: @unchecked Sendable {
         }
     }
 
-    nonisolated func writeImmediately(level: AppLogLevel, type: AppLogType, message: String) {
-        guard NodeSeekDebugConfig.enableFileLogging else { return }
+    nonisolated func writeImmediately(
+        level: AppLogLevel,
+        type: AppLogType,
+        message: String,
+        bypassesFileLoggingSwitch: Bool = false
+    ) {
+        guard bypassesFileLoggingSwitch || NodeSeekDebugConfig.enableFileLogging else { return }
         queue.sync {
             self.append(level: level, type: type, message: message)
+        }
+    }
+
+    /// 保留一个月：删掉超过 30 天的最旧分段与崩溃文件。
+    /// 异步排进写入队列，不堵启动；调用方需要确认完成时用 `flush()`。
+    nonisolated func pruneExpiredLogFiles() {
+        queue.async {
+            self.pruneExpiredLogFiles(in: self.directoryOverride ?? Self.defaultDirectory(), now: Date())
         }
     }
 
@@ -363,6 +407,9 @@ private final class AppLogFileWriter: @unchecked Sendable {
         if activeHandle == nil || activeSegment != segment || activeDirectoryPath != directory.path {
             do {
                 try openSegment(segment, in: directory)
+                // 换到新分段时顺带清理超期文件：每段只扫一次目录，
+                // 不给每行日志加开销；当前分段在清理里被排除，不会被误删。
+                pruneExpiredLogFiles(in: directory, now: now)
             } catch {
                 Logger(subsystem: "com.nodeseek.app", category: "Logging")
                     .error("日志分段打开失败: \(error.localizedDescription, privacy: .public)")
@@ -439,6 +486,83 @@ private final class AppLogFileWriter: @unchecked Sendable {
             guard FileManager.default.fileExists(atPath: file.url.path) else { continue }
             try FileManager.default.removeItem(at: file.url)
         }
+    }
+
+    /// 删除超过保留期的分段与崩溃文件，只在串行 `queue` 上执行。
+    ///
+    /// 日期优先取文件名里的时间戳（分段 `yyyyMMdd-HHmm`、崩溃
+    /// `yyyyMMdd-HHmmss`，也兼容按天命名的 `yyyyMMdd`），解析不出的
+    /// （含无日期的历史累计日志）退回文件修改时间；两者都拿不到就保留，
+    /// 宁可多留也不误删。当前正在写的分段永不删除。
+    private func pruneExpiredLogFiles(in directory: URL, now: Date) {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        let cutoff = now.addingTimeInterval(-Self.retentionInterval)
+        let activeFileName = activeDirectoryPath == directory.path
+            ? activeSegment.map { "\(Self.segmentPrefix)\($0)\(Self.segmentSuffix)" }
+            : nil
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        for url in urls {
+            let fileName = url.lastPathComponent
+            guard Self.isLogFileName(fileName), fileName != activeFileName else { continue }
+            let fileDate = Self.logFileDate(for: fileName)
+                ?? (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            guard let fileDate, fileDate < cutoff else { continue }
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                Logger(subsystem: "com.nodeseek.app", category: "Logging")
+                    .warning("清理超期日志失败: \(fileName, privacy: .public)")
+            }
+        }
+    }
+
+    /// 从日志文件名解析时间戳；格式对不上返回 `nil`，由调用方退回修改时间。
+    private static func logFileDate(for fileName: String) -> Date? {
+        let rawValue: String
+        if fileName.hasPrefix(segmentPrefix), fileName.hasSuffix(segmentSuffix) {
+            rawValue = String(fileName.dropFirst(segmentPrefix.count).dropLast(segmentSuffix.count))
+        } else if fileName.hasPrefix(crashPrefix), fileName.hasSuffix(segmentSuffix) {
+            rawValue = String(fileName.dropFirst(crashPrefix.count).dropLast(segmentSuffix.count))
+        } else {
+            return nil
+        }
+        let parts = rawValue.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2,
+              parts[0].count == 8,
+              parts[0].allSatisfy { $0.isASCII && $0.isNumber } else {
+            return nil
+        }
+        let day = Array(parts[0])
+        var components = DateComponents(
+            year: Int(String(day[0..<4])),
+            month: Int(String(day[4..<6])),
+            day: Int(String(day[6..<8]))
+        )
+        if parts.count == 2 {
+            // 分段到分钟（HHmm），崩溃到秒（HHmmss）。
+            guard parts[1].count == 4 || parts[1].count == 6,
+                  parts[1].allSatisfy { $0.isASCII && $0.isNumber } else {
+                return nil
+            }
+            let time = Array(parts[1])
+            components.hour = Int(String(time[0..<2]))
+            components.minute = Int(String(time[2..<4]))
+            components.second = parts[1].count == 6 ? Int(String(time[4..<6])) : 0
+        }
+        guard let date = segmentCalendar.date(from: components) else { return nil }
+        // 日历会把 20261340 这类非法日期顺延成合法日期，回读比对挡住它，
+        // 免得一个坏文件名算出未来日期、永远清不掉。
+        let roundTrip = segmentCalendar.dateComponents([.year, .month, .day], from: date)
+        guard roundTrip.year == components.year,
+              roundTrip.month == components.month,
+              roundTrip.day == components.day else {
+            return nil
+        }
+        return date
     }
 
     private func isManaged(_ url: URL, in directory: URL) -> Bool {
@@ -567,31 +691,43 @@ final class AppRuntimeMonitor {
 
     private init() {}
 
+    /// 会话跟踪不受文件日志开关控制：开关关着也要记心跳与场景状态，
+    /// 否则崩溃/被杀后下次启动无从判断上一次是异常结束。
+    /// 只有异常结束这一行走 `critical` 必写，普通启动行仍受开关控制。
     func applicationDidLaunch() {
-        guard NodeSeekDebugConfig.enableFileLogging else { return }
         let wasForeground = defaults.bool(forKey: StorageKey.sessionOpen)
             && defaults.string(forKey: StorageKey.sceneState) == "active"
         if wasForeground {
             let timestamp = defaults.object(forKey: StorageKey.lastHeartbeat) as? Date
-            AppLog.important(.error, .runtime, "检测到上一次前台会话异常结束，最后心跳=\(timestamp?.description ?? "未知")")
+            AppLog.critical(.error, .runtime, "检测到上一次前台会话异常结束，最后心跳=\(timestamp?.description ?? "未知")")
         }
         defaults.set(true, forKey: StorageKey.sessionOpen)
         defaults.set("launching", forKey: StorageKey.sceneState)
         defaults.set(Date(), forKey: StorageKey.lastHeartbeat)
+        AppLog.pruneExpiredFileLogs()
         AppLog.important(.notice, .runtime, "监控会话启动")
     }
 
     func monitoringSettingDidChange(isEnabled: Bool) {
         if isEnabled {
-            applicationDidLaunch()
+            // 会话跟踪一直开着，开开关不需要重开会话——重跑启动判定会把
+            // 当前前台会话误报成"上一次异常结束"。只需刷新活跃状态。
             sceneDidBecomeActive()
         } else {
-            markSessionClosed(reason: "用户关闭监控")
+            // 关开关只停普通日志，会话与看门狗继续：不能把会话标成已关闭，
+            // 否则之后崩溃/被杀就检测不到异常结束，卡死也不再记录。
+            stateQueue.async {
+                self.isSceneActive = true
+                self.lastMainThreadHeartbeat = Date()
+            }
+            defaults.set(true, forKey: StorageKey.sessionOpen)
+            defaults.set("active", forKey: StorageKey.sceneState)
+            defaults.set(Date(), forKey: StorageKey.lastHeartbeat)
+            startWatchdogIfNeeded()
         }
     }
 
     func sceneDidBecomeActive() {
-        guard NodeSeekDebugConfig.enableFileLogging else { return }
         stateQueue.async {
             self.isSceneActive = true
             self.lastMainThreadHeartbeat = Date()
@@ -621,7 +757,6 @@ final class AppRuntimeMonitor {
     }
 
     private func updateSceneState(_ state: String, message: String) {
-        guard NodeSeekDebugConfig.enableFileLogging else { return }
         stateQueue.async { self.isSceneActive = false }
         defaults.set(state, forKey: StorageKey.sceneState)
         defaults.set(Date(), forKey: StorageKey.lastHeartbeat)
@@ -663,7 +798,7 @@ final class AppRuntimeMonitor {
         stateQueue.async {
             if self.didReportCurrentStall, let reportedAt = self.reportedStallAt {
                 let heldMs = Int(Date().timeIntervalSince(reportedAt) * 1000)
-                AppLog.important(
+                AppLog.critical(
                     .error,
                     .runtime,
                     "卡死已恢复: 从报卡死到主线程重新跑起来 \(heldMs)ms，期间最后阶段=\(MainThreadPhaseRecorder.shared.describe)"
@@ -686,7 +821,7 @@ final class AppRuntimeMonitor {
         if didReportCurrentStall {
             guard let reportedAt = reportedStallAt,
                   Date().timeIntervalSince(reportedAt) >= 30 else { return }
-            AppLog.important(
+            AppLog.critical(
                 .error,
                 .runtime,
                 "主线程仍未响应，距最后心跳约 \(Int(Date().timeIntervalSince(lastMainThreadHeartbeat))) 秒，"
@@ -698,11 +833,11 @@ final class AppRuntimeMonitor {
         didReportCurrentStall = true
         reportedStallAt = Date()
         let stack = AppCrashReporter.liveMainThreadStack() ?? "取不到"
-        AppLog.important(
+        AppLog.critical(
             .error,
             .runtime,
             "主线程超过 5 秒未响应，可能发生卡死。最后阶段=\(MainThreadPhaseRecorder.shared.describe)"
         )
-        AppLog.important(.error, .runtime, "卡死现场主线程堆栈: \(stack)")
+        AppLog.critical(.error, .runtime, "卡死现场主线程堆栈: \(stack)")
     }
 }

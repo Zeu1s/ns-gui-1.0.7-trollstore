@@ -76,7 +76,7 @@ struct AppLogTests {
 
             let content = try AppLog.fileLogContent()
 
-            #expect(AppLog.fileLogURL.lastPathComponent == "nodeseek.log")
+            #expect(AppLog.fileLogURL.lastPathComponent.hasPrefix("nodeseek-monitor-"))
             #expect(content.contains("[info] [PostDetail] ["))
             #expect(content.contains("detail log message"))
         }
@@ -176,6 +176,54 @@ struct AppLogTests {
         }
     }
 
+    /// 关文件日志开关时普通日志与生命周期行不写，
+    /// 崩溃/卡死/异常结束走的 critical 仍落盘。
+    @Test func criticalLogsWriteWhenFileLoggingIsDisabled() async throws {
+        try await withTemporaryFileLogging { _ in
+            NodeSeekDebugConfig.enableFileLogging = false
+            AppLog.info(.runtime, "ordinary message while disabled")
+            AppLog.important(.notice, .runtime, "lifecycle message while disabled")
+            AppLog.critical(.error, .runtime, "critical message while disabled")
+            AppLog.flushFileLogsForTesting()
+
+            let content = try AppLog.fileLogContent()
+            #expect(content.contains("critical message while disabled"))
+            #expect(content.contains("ordinary message while disabled") == false)
+            #expect(content.contains("lifecycle message while disabled") == false)
+        }
+    }
+
+    /// 超过 30 天的分段与崩溃文件被清理，保留期内的保留。
+    @Test func pruneRemovesLogFilesOlderThanThirtyDays() async throws {
+        try await withTemporaryFileLogging { directory in
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyyMMdd-HHmm"
+            let oldSegment = directory.appendingPathComponent(
+                "nodeseek-monitor-\(formatter.string(from: Date().addingTimeInterval(-31 * 86_400))).log"
+            )
+            let recentSegment = directory.appendingPathComponent(
+                "nodeseek-monitor-\(formatter.string(from: Date().addingTimeInterval(-29 * 86_400))).log"
+            )
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let oldCrash = directory.appendingPathComponent(
+                "nodeseek-crash-\(formatter.string(from: Date().addingTimeInterval(-31 * 86_400))).log"
+            )
+            for url in [oldSegment, recentSegment, oldCrash] {
+                try Data("log".utf8).write(to: url)
+            }
+
+            AppLog.pruneExpiredFileLogs()
+            AppLog.flushFileLogsForTesting()
+
+            #expect(FileManager.default.fileExists(atPath: oldSegment.path) == false)
+            #expect(FileManager.default.fileExists(atPath: oldCrash.path) == false)
+            #expect(FileManager.default.fileExists(atPath: recentSegment.path) == true)
+        }
+    }
+
     @Test func avatarImageLogsAreSkippedWhenDebugSwitchIsDisabled() async throws {
         try await withTemporaryFileLogging(avatarImageLogs: false) { _ in
             AvatarImageLoader(cookieBridge: CookieBridge()).loadAvatar(
@@ -217,6 +265,9 @@ struct AppLogTests {
     }
 
     private func logURL(in directory: URL) -> URL {
-        directory.appendingPathComponent("nodeseek.log")
+        // 现行分段命名 nodeseek-monitor-<时间>.log；无文件时回退旧名供存在性断言。
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return files.first { $0.lastPathComponent.hasPrefix("nodeseek-monitor-") }
+            ?? directory.appendingPathComponent("nodeseek.log")
     }
 }
