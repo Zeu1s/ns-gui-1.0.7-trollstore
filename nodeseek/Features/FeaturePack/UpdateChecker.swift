@@ -17,7 +17,10 @@ final class UpdateChecker {
     private let repo = "Zeu1s/ns-gui-1.0.7-trollstore"
     private var didCheck = false
 
-    func check(force: Bool = false) {
+    private weak var presenter: UIViewController?
+
+    func check(force: Bool = false, presenter: UIViewController? = nil) {
+        if let presenter { self.presenter = presenter }
         guard force || !didCheck else { return }
         didCheck = true
 
@@ -30,7 +33,10 @@ final class UpdateChecker {
 
         let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         let currentBuild = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
-        guard !currentVersion.isEmpty else { return }
+        guard !currentVersion.isEmpty else {
+            if force { presentMessage(title: "检查更新失败", message: "读不到当前版本号。") }
+            return
+        }
 
         // 拉 Release 列表逐个匹配，不能用 /releases/latest：
         // 仓库里还有旧版本线的 Release，latest 会拿到别人的。
@@ -39,10 +45,31 @@ final class UpdateChecker {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.timeoutInterval = 10
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            guard let self, let data,
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            guard let self else { return }
+            // 手动检查任何结果都要有反馈，不能静默失败
+            func fail(_ reason: String) {
+                guard force else { return }
+                DispatchQueue.main.async {
+                    self.presentMessage(title: "检查更新失败", message: reason)
+                }
+            }
+            if let error {
+                fail("网络请求失败：\(error.localizedDescription)")
+                return
+            }
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                fail(http.statusCode == 403
+                     ? "GitHub 接口限流（403），稍后再试。"
+                     : "GitHub 接口返回 \(http.statusCode)，稍后再试。")
+                return
+            }
+            guard let data,
                   let releases = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-            else { return }
+            else {
+                fail("GitHub 返回的数据解析失败。")
+                return
+            }
 
             // 只认同版本线：资产名 Zeu1s-<当前版本>-trollstore-build<N>.ipa，
             // 或 tag 含当前版本且带 build<N>。取 build 号最大的一个。
@@ -74,7 +101,8 @@ final class UpdateChecker {
             }
 
             // 用户点过「跳过此版本」就不再提醒同一 build
-            if UserDefaults.standard.integer(forKey: "UpdateChecker.skippedBuild") == best.build {
+            if !force,
+               UserDefaults.standard.integer(forKey: "UpdateChecker.skippedBuild") == best.build {
                 return
             }
 
@@ -107,9 +135,13 @@ final class UpdateChecker {
     }
 
     private func presentUpToDate(version: String, build: Int) {
+        presentMessage(title: "已是最新版本",
+                       message: "当前版本 \(version) (build \(build))。")
+    }
+
+    private func presentMessage(title: String, message: String) {
         guard let top = topViewController() else { return }
-        let alert = UIAlertController(title: "已是最新版本",
-                                      message: "当前版本 \(version) (build \(build))。",
+        let alert = UIAlertController(title: title, message: message,
                                       preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "好", style: .default))
         top.present(alert, animated: true)
@@ -135,12 +167,29 @@ final class UpdateChecker {
     }
 
     private func topViewController() -> UIViewController? {
-        guard let root = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .flatMap({ $0.windows })
-            .first(where: { $0.isKeyWindow })?.rootViewController else { return nil }
-        var top = root
-        while let presented = top.presentedViewController { top = presented }
-        return top
+        // 优先用入口传入的页面，避免猜顶层猜到容器/被遮挡的 VC 上弹窗无反应
+        var top: UIViewController?
+        if let presenter, presenter.view.window != nil {
+            top = presenter
+        } else {
+            top = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows })
+                .first(where: { $0.isKeyWindow })?.rootViewController
+        }
+        guard var current = top else { return nil }
+        while true {
+            if let presented = current.presentedViewController {
+                current = presented
+            } else if let nav = current as? UINavigationController,
+                      let visible = nav.visibleViewController {
+                current = visible
+            } else if let tab = current as? UITabBarController,
+                      let selected = tab.selectedViewController {
+                current = selected
+            } else {
+                return current
+            }
+        }
     }
 }

@@ -38,8 +38,8 @@ final class FeaturePackHubViewController: UITableViewController {
         Item(title: "seek.li 邮箱", detail: "原生邮箱：收发信、搜索、验证码识别", icon: "envelope") { vc in
             vc.navigationController?.pushViewController(SeekMailViewController(), animated: true)
         },
-        Item(title: "检查更新", detail: "查 GitHub Release，有新版跳巨魔安装", icon: "arrow.triangle.2.circlepath") { _ in
-            UpdateChecker.shared.check(force: true)
+        Item(title: "检查更新", detail: "查 GitHub Release，有新版跳巨魔安装", icon: "arrow.triangle.2.circlepath") { vc in
+            UpdateChecker.shared.check(force: true, presenter: vc)
         }
     ]
 
