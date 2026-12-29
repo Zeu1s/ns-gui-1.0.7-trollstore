@@ -487,6 +487,7 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
             animated: true)
     }
 
+
     @objc private func moreTapped() {
         let alert = UIAlertController(title: "seek.li 邮箱", message: nil, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: "切换邮箱", style: .default) { [weak self] _ in self?.switchMailbox() })
@@ -636,6 +637,12 @@ final class SeekMailDetailViewController: UIViewController {
     private var mail: [String: Any]
     private let mailboxes: [[String: Any]]
     private let webView = WKWebView()
+    private var translatedSubject: String?
+    private var translatedBody: String?
+    private var showingTranslation = false
+    private var isTranslating = false
+    private var translateButton: UIBarButtonItem?
+    private var moreButton: UIBarButtonItem?
 
     init(mail: [String: Any], mailboxes: [[String: Any]]) {
         self.mail = mail
@@ -653,9 +660,14 @@ final class SeekMailDetailViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        let translate = UIBarButtonItem(title: "翻译", style: .plain,
+                                        target: self, action: #selector(translateTapped))
+        let more = UIBarButtonItem(
             image: UIImage(systemName: "ellipsis.circle"), style: .plain,
             target: self, action: #selector(moreTapped))
+        translateButton = translate
+        moreButton = more
+        navigationItem.rightBarButtonItems = [more, translate]
         webView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webView)
         NSLayoutConstraint.activate([
@@ -681,7 +693,8 @@ final class SeekMailDetailViewController: UIViewController {
     }
 
     private func render() {
-        let subject = SeekMailField.string(mail, ["subject", "title"])
+        let originalSubject = SeekMailField.string(mail, ["subject", "title"])
+        let subject = (showingTranslation ? translatedSubject : nil) ?? originalSubject
         let fromName = SeekMailField.string(mail, ["fromName"])
         let from = SeekMailField.string(mail, ["fromAddress", "from", "sender"])
         let to = SeekMailField.string(mail, ["toAddress", "to", "recipient"])
@@ -694,9 +707,15 @@ final class SeekMailDetailViewController: UIViewController {
         }.joined(separator: "<br>")
         let codeText = SeekMailField.verificationCode(in: mail)
             .map { "<p><b>验证码：\($0)</b>（已复制到剪贴板）</p>" } ?? ""
-        let body = htmlBody.isEmpty
-            ? "<pre style=\"white-space:pre-wrap\">\(Self.escape(textBody))</pre>"
-            : htmlBody
+        let body: String
+        if showingTranslation, let translatedBody {
+            body = "<p><i>已翻译为中文（邮件内容经 Google 翻译服务处理）</i></p>"
+                + "<pre style=\"white-space:pre-wrap\">\(Self.escape(translatedBody))</pre>"
+        } else if htmlBody.isEmpty {
+            body = "<pre style=\"white-space:pre-wrap\">\(Self.escape(textBody))</pre>"
+        } else {
+            body = htmlBody
+        }
         let fromText = fromName.isEmpty ? from : "\(fromName) &lt;\(from)&gt;"
         let html = """
         <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -714,6 +733,155 @@ final class SeekMailDetailViewController: UIViewController {
         text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    // MARK: - 翻译（Google 免费端点，无需 Key；内容会发送给 Google 翻译服务）
+
+    @objc private func translateTapped() {
+        if isTranslating { return }
+        if translatedBody != nil {
+            showingTranslation.toggle()
+            translateButton?.title = showingTranslation ? "原文" : "翻译"
+            render()
+            return
+        }
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: "seekMail.translatePrivacyConfirmed") == false {
+            let alert = UIAlertController(
+                title: "翻译邮件",
+                message: "主题和正文将发送给 Google 翻译服务处理，译为中文。验证码等敏感邮件请谨慎使用。",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+            alert.addAction(UIAlertAction(title: "继续翻译", style: .default) { [weak self] _ in
+                defaults.set(true, forKey: "seekMail.translatePrivacyConfirmed")
+                self?.startTranslation()
+            })
+            present(alert, animated: true)
+            return
+        }
+        startTranslation()
+    }
+
+    private func startTranslation() {
+        let subject = SeekMailField.string(mail, ["subject", "title"])
+        var textBody = SeekMailField.string(mail, ["bodyText", "text", "body", "content", "snippet"])
+        if textBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            textBody = Self.plainText(fromHTML:
+                SeekMailField.string(mail, ["bodyHtml", "html", "htmlBody", "contentHtml"]))
+        }
+        guard subject.isEmpty == false || textBody.isEmpty == false else {
+            showMessage("没有可翻译的内容")
+            return
+        }
+        isTranslating = true
+        translateButton?.title = "翻译中…"
+        translateButton?.isEnabled = false
+        Task { @MainActor in
+            defer {
+                isTranslating = false
+                translateButton?.isEnabled = true
+                translateButton?.title = showingTranslation ? "原文" : "翻译"
+            }
+            do {
+                if subject.isEmpty == false {
+                    translatedSubject = try await Self.translate(subject)
+                }
+                if textBody.isEmpty == false {
+                    translatedBody = try await Self.translateLong(textBody)
+                } else {
+                    translatedBody = ""
+                }
+                showingTranslation = true
+                render()
+            } catch {
+                translatedSubject = nil
+                translatedBody = nil
+                showMessage("翻译失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 长文按段落切分逐段翻译（单请求约 1200 字，避免 URL 过长）。
+    private static func translateLong(_ text: String) async throws -> String {
+        let limit = 24000
+        var source = text
+        var truncated = false
+        if source.count > limit {
+            source = String(source.prefix(limit))
+            truncated = true
+        }
+        var chunks: [String] = []
+        var current = ""
+        for paragraph in source.components(separatedBy: "\n") {
+            var rest = paragraph
+            while rest.count > 1200 {
+                if current.isEmpty == false { chunks.append(current); current = "" }
+                chunks.append(String(rest.prefix(1200)))
+                rest = String(rest.dropFirst(1200))
+            }
+            if current.count + rest.count + 1 > 1200, current.isEmpty == false {
+                chunks.append(current)
+                current = rest
+            } else {
+                current = current.isEmpty ? rest : current + "\n" + rest
+            }
+        }
+        if current.isEmpty == false { chunks.append(current) }
+        var results: [String] = []
+        for chunk in chunks {
+            if chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                results.append(chunk)
+            } else {
+                results.append(try await translate(chunk))
+            }
+        }
+        var joined = results.joined(separator: "\n")
+        if truncated { joined += "\n\n（正文过长，仅翻译前 \(limit) 字）" }
+        return joined
+    }
+
+    private static func translate(_ text: String) async throws -> String {
+        var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
+        components.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: "auto"),
+            URLQueryItem(name: "tl", value: "zh-CN"),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: text)
+        ]
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = 20
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw NSError(domain: "SeekMailTranslate", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "翻译服务返回 HTTP \(http.statusCode)，稍后再试"])
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              let segments = root.first as? [Any] else {
+            throw NSError(domain: "SeekMailTranslate", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "翻译服务返回内容无法解析"])
+        }
+        let translated = segments.compactMap { ($0 as? [Any])?.first as? String }.joined()
+        guard translated.isEmpty == false else {
+            throw NSError(domain: "SeekMailTranslate", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "翻译服务未返回译文"])
+        }
+        return translated
+    }
+
+    private static func plainText(fromHTML html: String) -> String {
+        var text = html
+        for tag in ["<br>", "<br/>", "<br />", "</p>", "</div>", "</li>", "</tr>"] {
+            text = text.replacingOccurrences(of: tag, with: "\n", options: .caseInsensitive)
+        }
+        text = text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let entities = ["&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
+                        "&quot;": "\"", "&#39;": "'", "&apos;": "'"]
+        for (entity, value) in entities {
+            text = text.replacingOccurrences(of: entity, with: value)
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     @objc private func moreTapped() {
@@ -772,7 +940,7 @@ final class SeekMailDetailViewController: UIViewController {
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         if let popover = alert.popoverPresentationController {
-            popover.barButtonItem = navigationItem.rightBarButtonItem
+            popover.barButtonItem = moreButton
         }
         present(alert, animated: true)
     }
