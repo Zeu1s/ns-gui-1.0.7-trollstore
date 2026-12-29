@@ -533,7 +533,7 @@ private final class AppLogFileWriter: @unchecked Sendable {
         let parts = rawValue.split(separator: "-", omittingEmptySubsequences: false)
         guard parts.count == 1 || parts.count == 2,
               parts[0].count == 8,
-              parts[0].allSatisfy { $0.isASCII && $0.isNumber } else {
+              parts[0].allSatisfy({ $0.isASCII && $0.isNumber }) else {
             return nil
         }
         let day = Array(parts[0])
@@ -545,7 +545,7 @@ private final class AppLogFileWriter: @unchecked Sendable {
         if parts.count == 2 {
             // 分段到分钟（HHmm），崩溃到秒（HHmmss）。
             guard parts[1].count == 4 || parts[1].count == 6,
-                  parts[1].allSatisfy { $0.isASCII && $0.isNumber } else {
+                  parts[1].allSatisfy({ $0.isASCII && $0.isNumber }) else {
                 return nil
             }
             let time = Array(parts[1])
