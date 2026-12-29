@@ -140,14 +140,15 @@ final class RecentVisitedPostsViewController: UIViewController {
     private func postItem(from record: VisitedPostRecord) -> PostListItem {
         let relativeDate = relativeDateFormatter.localizedString(for: record.visitedAt, relativeTo: Date())
         let resolvedSummary = resolvedPostSummaries[record.postID]
-        let resolvedAuthorName = (resolvedSummary?.authorName ?? "")
+        let resolvedAuthorName = (resolvedSummary?.authorName ?? record.authorName ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let post = PostSummary(
             id: record.postID,
             title: record.title,
             url: record.url,
             authorName: resolvedAuthorName.isEmpty ? "最近浏览" : resolvedAuthorName,
-            nodeName: resolvedSummary?.nodeName,
+            // 板块优先用落盘值，打开即显示，不等逐帖补抓。
+            nodeName: record.nodeName ?? resolvedSummary?.nodeName,
             replyCount: max(resolvedSummary?.replyCount ?? 0, record.replyCount),
             viewCount: max(resolvedSummary?.viewCount ?? 0, record.viewCount),
             lastActivityText: "浏览于 \(relativeDate)",
@@ -171,9 +172,10 @@ final class RecentVisitedPostsViewController: UIViewController {
         // 从列表点进过的帖子立刻就能显示板块。
         applyCachedSummaries(for: candidates)
 
-        // 只补真正缺头像的记录。此前整页 30 条无条件重打，而元数据早就写回了
-        // visitedStore，等于每次进历史页都把同一批帖子再轰一遍。
-        let pending = candidates.filter { $0.avatarURL == nil }
+        // 只补真正缺头像或板块的记录。此前整页 30 条无条件重打，而元数据早就
+        // 写回了 visitedStore，等于每次进历史页都把同一批帖子再轰一遍。
+        // 补齐后写回落盘，同一帖只补一次。
+        let pending = candidates.filter { $0.avatarURL == nil || $0.nodeName == nil }
         guard pending.isEmpty == false else { return }
         metadataRefreshGeneration += 1
         let generation = metadataRefreshGeneration
@@ -219,8 +221,10 @@ final class RecentVisitedPostsViewController: UIViewController {
                     url: record.url,
                     visitedAt: record.visitedAt,
                     avatarURL: summary.avatarURL ?? record.avatarURL,
-                    viewCount: summary.viewCount,
-                    replyCount: summary.replyCount
+                    viewCount: max(summary.viewCount, record.viewCount),
+                    replyCount: max(summary.replyCount, record.replyCount),
+                    nodeName: summary.nodeName ?? record.nodeName,
+                    authorName: summary.authorName.isEmpty ? record.authorName : summary.authorName
                 )
             }
             guard refreshedRecords != self.records else { return }
@@ -249,6 +253,27 @@ final class RecentVisitedPostsViewController: UIViewController {
                   self.metadataRefreshGeneration == generation else { return }
             self.resolvedPostSummaries.merge(filled) { existing, new in
                 existing.nodeName?.isEmpty == false ? existing : new
+            }
+            // 白拿到的板块/作者顺手落盘，下次打开（含冷启动）直接显示。
+            let enriched = self.records.compactMap { record -> VisitedPostRecord? in
+                guard let summary = filled[record.postID],
+                      record.nodeName == nil || record.authorName == nil else { return nil }
+                return VisitedPostRecord(
+                    postID: record.postID,
+                    title: record.title,
+                    url: record.url,
+                    visitedAt: record.visitedAt,
+                    avatarURL: record.avatarURL ?? summary.avatarURL,
+                    viewCount: max(record.viewCount, summary.viewCount),
+                    replyCount: max(record.replyCount, summary.replyCount),
+                    nodeName: record.nodeName ?? summary.nodeName,
+                    authorName: record.authorName ?? (summary.authorName.isEmpty ? nil : summary.authorName)
+                )
+            }
+            if enriched.isEmpty == false {
+                self.visitedStore.updateMetadata(enriched)
+                let enrichedByID = Dictionary(uniqueKeysWithValues: enriched.map { ($0.postID, $0) })
+                self.records = self.records.map { enrichedByID[$0.postID] ?? $0 }
             }
             self.renderRecordsPreservingViewport()
         }

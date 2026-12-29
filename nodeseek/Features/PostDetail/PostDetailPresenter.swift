@@ -492,7 +492,9 @@ class PostDetailPresenter: PostDetailPresenterProtocol {
             title: detail.title,
             url: url,
             authorName: detail.authorName,
-            nodeName: nil,
+            // 板块名详情解析里就有（categoryWord），此前传 nil 把它丢了，
+            // 最近浏览只能再逐帖抓一遍。
+            nodeName: detail.categoryWord ?? sourceStatistics?.nodeName ?? storedStatistics?.nodeName,
             replyCount: resolvedReplyCount,
             viewCount: resolvedViewCount,
             lastActivityText: detail.metadataText,

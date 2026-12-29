@@ -15,6 +15,10 @@ nonisolated struct VisitedPostRecord: Equatable, Sendable {
     let avatarURL: URL?
     let viewCount: Int
     let replyCount: Int
+    /// 板块名与作者名随记录一起落盘。此前记录里根本没有板块字段，
+    /// 最近浏览每次打开都只能靠内存缓存或逐帖抓详情补，板块显示必然慢。
+    let nodeName: String?
+    let authorName: String?
 
     init(
         postID: String,
@@ -23,7 +27,9 @@ nonisolated struct VisitedPostRecord: Equatable, Sendable {
         visitedAt: Date,
         avatarURL: URL?,
         viewCount: Int = 0,
-        replyCount: Int = 0
+        replyCount: Int = 0,
+        nodeName: String? = nil,
+        authorName: String? = nil
     ) {
         self.postID = postID
         self.title = title
@@ -32,6 +38,8 @@ nonisolated struct VisitedPostRecord: Equatable, Sendable {
         self.avatarURL = avatarURL
         self.viewCount = viewCount
         self.replyCount = replyCount
+        self.nodeName = nodeName
+        self.authorName = authorName
     }
 }
 
@@ -123,14 +131,19 @@ final class VisitedPostStore: VisitedPostStoreProtocol {
     }
 
     func markVisited(post: PostSummary, visitedAt: Date) {
+        // 本次来源没带板块/作者时保留旧记录里的，别把已补齐的元数据冲掉。
+        let existing = record(forPostID: post.id)
+        let incomingAuthor = post.authorName.trimmingCharacters(in: .whitespacesAndNewlines)
         let record = VisitedPostRecord(
             postID: post.id,
             title: post.title,
             url: post.url,
             visitedAt: visitedAt,
-            avatarURL: post.avatarURL,
-            viewCount: post.viewCount,
-            replyCount: post.replyCount
+            avatarURL: post.avatarURL ?? existing?.avatarURL,
+            viewCount: max(post.viewCount, existing?.viewCount ?? 0),
+            replyCount: max(post.replyCount, existing?.replyCount ?? 0),
+            nodeName: post.nodeName ?? existing?.nodeName,
+            authorName: incomingAuthor.isEmpty ? existing?.authorName : incomingAuthor
         )
 
         records.removeAll { $0.postID == record.postID }

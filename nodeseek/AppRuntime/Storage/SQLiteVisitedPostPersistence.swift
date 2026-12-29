@@ -36,7 +36,7 @@ final class SQLiteVisitedPostPersistence: VisitedPostPersistence, @unchecked Sen
 
     func loadRecent(limit: Int) throws -> [VisitedPostRecord] {
         let sql = """
-        SELECT post_id, title, url, visited_at, avatar_url, view_count, reply_count
+        SELECT post_id, title, url, visited_at, avatar_url, view_count, reply_count, node_name, author_name
         FROM visited_posts
         ORDER BY visited_at DESC
         LIMIT ?;
@@ -66,7 +66,9 @@ final class SQLiteVisitedPostPersistence: VisitedPostPersistence, @unchecked Sen
                 visitedAt: visitedAt,
                 avatarURL: avatarURLString.flatMap(URL.init(string:)),
                 viewCount: max(0, viewCount),
-                replyCount: max(0, replyCount)
+                replyCount: max(0, replyCount),
+                nodeName: nullableTextColumn(statement, index: 7),
+                authorName: nullableTextColumn(statement, index: 8)
             ))
         }
 
@@ -75,15 +77,17 @@ final class SQLiteVisitedPostPersistence: VisitedPostPersistence, @unchecked Sen
 
     func upsert(_ record: VisitedPostRecord) throws {
         let sql = """
-        INSERT INTO visited_posts (post_id, title, url, visited_at, avatar_url, view_count, reply_count)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO visited_posts (post_id, title, url, visited_at, avatar_url, view_count, reply_count, node_name, author_name)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(post_id) DO UPDATE SET
             title = excluded.title,
             url = excluded.url,
             visited_at = excluded.visited_at,
             avatar_url = excluded.avatar_url,
             view_count = excluded.view_count,
-            reply_count = excluded.reply_count;
+            reply_count = excluded.reply_count,
+            node_name = excluded.node_name,
+            author_name = excluded.author_name;
         """
         var statement: OpaquePointer?
         try prepare(sql, statement: &statement)
@@ -96,6 +100,8 @@ final class SQLiteVisitedPostPersistence: VisitedPostPersistence, @unchecked Sen
         bindNullable(record.avatarURL?.absoluteString, to: statement, index: 5)
         sqlite3_bind_int64(statement, 6, Int64(max(0, record.viewCount)))
         sqlite3_bind_int64(statement, 7, Int64(max(0, record.replyCount)))
+        bindNullable(record.nodeName, to: statement, index: 8)
+        bindNullable(record.authorName, to: statement, index: 9)
 
         try stepDone(statement)
     }
@@ -169,12 +175,16 @@ final class SQLiteVisitedPostPersistence: VisitedPostPersistence, @unchecked Sen
             visited_at REAL NOT NULL,
             avatar_url TEXT,
             view_count INTEGER NOT NULL DEFAULT 0,
-            reply_count INTEGER NOT NULL DEFAULT 0
+            reply_count INTEGER NOT NULL DEFAULT 0,
+            node_name TEXT,
+            author_name TEXT
         );
         """)
         try addColumnIfNeeded(name: "avatar_url", definition: "avatar_url TEXT")
         try addColumnIfNeeded(name: "view_count", definition: "view_count INTEGER NOT NULL DEFAULT 0")
         try addColumnIfNeeded(name: "reply_count", definition: "reply_count INTEGER NOT NULL DEFAULT 0")
+        try addColumnIfNeeded(name: "node_name", definition: "node_name TEXT")
+        try addColumnIfNeeded(name: "author_name", definition: "author_name TEXT")
         try execute("""
         CREATE INDEX IF NOT EXISTS idx_visited_posts_visited_at
         ON visited_posts(visited_at DESC);

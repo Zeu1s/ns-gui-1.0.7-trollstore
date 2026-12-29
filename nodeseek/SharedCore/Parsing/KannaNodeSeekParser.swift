@@ -470,12 +470,15 @@ struct KannaNodeSeekParser: NodeSeekParser {
                 fromTitle: firstAttribute(in: item, xpaths: [XPathRules.contentUpdatedAt], attribute: "title")
             ).map { "编辑于 \($0)" }
         }
-        let categoryText = bodyItem.flatMap { firstText(in: $0, xpaths: [XPathRules.contentCategory]) }
-        let metadataText = [createdAtText, editedAtText, categoryText].compactMap(\.self).joined(separator: " · ").trimmedNonEmpty
-
         // 新版帖子页把完整 postData（views/categoryWord/rank/title 等）以 Base64
         // 放在 <script id="temp-script">，前端 JSON.parse(b64DecodeUnicode(...)) 注入 __config__。
         let detailExtras = decodePostDataExtras(in: html)
+        // 板块名优先取 DOM，取不到用 postData.categoryWord 兜底：服务端 HTML 里
+        // 板块节点经常还没渲染，只靠 XPath 会让详情页板块等 WebView 补读才出现。
+        let categoryText = bodyItem.flatMap { firstText(in: $0, xpaths: [XPathRules.contentCategory]) }
+            ?? detailExtras?.categoryWord
+        let metadataText = [createdAtText, editedAtText, categoryText].compactMap(\.self).joined(separator: " · ").trimmedNonEmpty
+
         let viewCountFromDetail = detailExtras?.views
         let categoryWord = detailExtras?.categoryWord
         let contentHTML = postDetailContentHTML(bodyItem: bodyItem, document: document)
