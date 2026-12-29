@@ -898,6 +898,7 @@ private final class SpyPostListPresenter: PostListPresenterProtocol {
     private(set) var didTapUserCommentsCount = 0
     private(set) var didTapUserCollectionsCount = 0
     private(set) var notificationURLs: [URL] = []
+    private(set) var didTapFeaturePackCount = 0
     private(set) var didTapSettingsCount = 0
     private(set) var didTapCategoryPreferencesCount = 0
     private(set) var accountProfileURLs: [URL] = []
@@ -945,6 +946,10 @@ private final class SpyPostListPresenter: PostListPresenterProtocol {
 
     func didTapSearch() {
         didTapSearchCount += 1
+    }
+
+    func didTapFeaturePack() {
+        didTapFeaturePackCount += 1
     }
 
     func didTapSettings() {

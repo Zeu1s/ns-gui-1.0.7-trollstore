@@ -84,6 +84,10 @@ class PostListRouter: PostListRouterProtocol {
         show(SearchViewController())
     }
 
+    func navigateToFeaturePack() {
+        show(FeaturePackHubViewController())
+    }
+
     func navigateToPostCategoryPreferences() {
         show(PostCategoryPreferencesViewController())
     }

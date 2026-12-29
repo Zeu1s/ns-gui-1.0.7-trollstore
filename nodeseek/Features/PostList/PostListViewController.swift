@@ -807,6 +807,9 @@ class PostListViewController: UIViewController {
         sideMenuViewController.onSearchTapped = { [weak self] in
             self?.presenter.didTapSearch()
         }
+        sideMenuViewController.onFeaturePackTapped = { [weak self] in
+            self?.presenter.didTapFeaturePack()
+        }
         sideMenuViewController.onSettingsTapped = { [weak self] in
             self?.presenter.didTapSettings()
         }

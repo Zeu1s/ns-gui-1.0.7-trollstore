@@ -46,6 +46,7 @@ protocol PostListPresenterProtocol: AnyObject {
     func didTapUserComments()
     func didTapUserCollections()
     func didTapSearch()
+    func didTapFeaturePack()
     func didTapSettings()
     func didTapCategoryPreferences()
     func didTapLogFile()
@@ -77,6 +78,7 @@ protocol PostListRouterProtocol: AnyObject {
     func navigateToUserComments()
     func navigateToUserCollections()
     func navigateToSearch()
+    func navigateToFeaturePack()
     func navigateToPostCategoryPreferences()
     func navigateToSettings(
         onLogout: @escaping @MainActor () -> Void,

@@ -130,6 +130,10 @@ class PostListPresenter: PostListPresenterProtocol {
         router.navigateToSearch()
     }
 
+    func didTapFeaturePack() {
+        router.navigateToFeaturePack()
+    }
+
     func didTapSettings() {
         #if DEBUG
         let detailTestAction: (@MainActor () -> Void)? = { [weak self] in

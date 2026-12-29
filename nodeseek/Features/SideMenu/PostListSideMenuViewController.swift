@@ -21,6 +21,7 @@ final class PostListSideMenuViewController: UIViewController {
     var onUserCommentsTapped: (() -> Void)?
     var onUserCollectionsTapped: (() -> Void)?
     var onSearchTapped: (() -> Void)?
+    var onFeaturePackTapped: (() -> Void)?
     var onSettingsTapped: (() -> Void)?
     private let accountController: PostListSideMenuAccountController
     private let avatarLoader = AvatarImageLoader.shared
@@ -129,6 +130,12 @@ final class PostListSideMenuViewController: UIViewController {
     private let favoritesEntryButton: UIButton = {
         let button = PostListSideMenuViewController.makeExtensionEntryButton(label: "收藏", systemImageName: "bookmark")
         button.accessibilityIdentifier = "post-list-side-menu-extension-favorites-button"
+        return button
+    }()
+
+    private let featurePackButton: UIButton = {
+        let button = PostListSideMenuViewController.makeMenuButton(title: "功能中心", systemImageName: "square.grid.2x2")
+        button.accessibilityIdentifier = "post-list-side-menu-feature-pack-button"
         return button
     }()
 
@@ -329,6 +336,7 @@ final class PostListSideMenuViewController: UIViewController {
         view.isHidden = true
         backdropView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(backdropTapped)))
         accountHeaderButton.addTarget(self, action: #selector(accountHeaderTapped), for: .touchUpInside)
+        featurePackButton.addTarget(self, action: #selector(featurePackButtonTapped), for: .touchUpInside)
         settingsButton.addTarget(self, action: #selector(settingsButtonTapped), for: .touchUpInside)
         newDiscussionButton.addTarget(self, action: #selector(newDiscussionButtonTapped), for: .touchUpInside)
         checkInButton.addTarget(self, action: #selector(checkInButtonTapped), for: .touchUpInside)
@@ -355,6 +363,7 @@ final class PostListSideMenuViewController: UIViewController {
         menuStackView.addArrangedSubview(lotteryButton)
         menuStackView.addArrangedSubview(searchButton)
         menuStackView.addArrangedSubview(recentVisitedButton)
+        menuStackView.addArrangedSubview(featurePackButton)
         menuStackView.addArrangedSubview(settingsButton)
 
         let sideMenuLeadingConstraint = sideMenuView.leadingAnchor.constraint(
@@ -421,6 +430,7 @@ final class PostListSideMenuViewController: UIViewController {
             lotteryButton.heightAnchor.constraint(equalToConstant: 48),
             searchButton.heightAnchor.constraint(equalToConstant: 48),
             recentVisitedButton.heightAnchor.constraint(equalToConstant: 48),
+            featurePackButton.heightAnchor.constraint(equalToConstant: 48),
             settingsButton.heightAnchor.constraint(equalToConstant: 48)
         ])
     }
@@ -449,6 +459,11 @@ final class PostListSideMenuViewController: UIViewController {
 
         hide(animated: true)
         onLoginTapped?()
+    }
+
+    @objc private func featurePackButtonTapped() {
+        hide(animated: true)
+        onFeaturePackTapped?()
     }
 
     @objc private func settingsButtonTapped() {
