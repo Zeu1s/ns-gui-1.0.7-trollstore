@@ -41,11 +41,8 @@ final class FeaturePackHubViewController: UITableViewController {
         Item(title: "屏蔽用户", detail: "站点屏蔽列表，看/取消/添加", icon: "person.crop.circle.badge.xmark") { vc in
             vc.navigationController?.pushViewController(BlockedUsersViewController(), animated: true)
         },
-        Item(title: "seek.li 邮箱", detail: "官方邮箱服务（网页版）", icon: "envelope") { vc in
-            // seek.li 为官方邮箱域名，登录态与论坛分离，走网页版。
-            if let url = URL(string: "https://seek.li") {
-                vc.navigationController?.pushViewController(NodeSeekWebViewController(url: url), animated: true)
-            }
+        Item(title: "seek.li 邮箱", detail: "原生邮箱：收发信、搜索、验证码识别", icon: "envelope") { vc in
+            vc.navigationController?.pushViewController(SeekMailViewController(), animated: true)
         },
         Item(title: "检查更新", detail: "查 GitHub Release，有新版跳巨魔安装", icon: "arrow.triangle.2.circlepath") { _ in
             UpdateChecker.shared.check(force: true)
