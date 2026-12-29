@@ -18,11 +18,20 @@ final class UpdateChecker {
     private var didCheck = false
 
     private weak var presenter: UIViewController?
+    private weak var loadingAlert: UIAlertController?
+    private var currentTask: URLSessionDataTask?
+    private var isChecking = false
 
     func check(force: Bool = false, presenter: UIViewController? = nil) {
         if let presenter { self.presenter = presenter }
         guard force || !didCheck else { return }
         didCheck = true
+        // 手动检查点击立刻给反馈：先弹「正在检查」，网络慢/不通也不会看起来没反应
+        if force {
+            guard !isChecking else { return }
+            isChecking = true
+            DispatchQueue.main.async { [weak self] in self?.presentLoading() }
+        }
 
         // 每天最多自动查一次
         let key = "UpdateChecker.lastCheck"
@@ -35,18 +44,24 @@ final class UpdateChecker {
         let currentBuild = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
         guard !currentVersion.isEmpty else {
             if force { presentMessage(title: "检查更新失败", message: "读不到当前版本号。") }
+            isChecking = false
             return
         }
 
         // 拉 Release 列表逐个匹配，不能用 /releases/latest：
         // 仓库里还有旧版本线的 Release，latest 会拿到别人的。
         let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=30")!
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+                             timeoutInterval: 15)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 10
+        req.setValue("NodeSeek/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             guard let self else { return }
+            self.isChecking = false
+            self.currentTask = nil
+            // 用户点了取消就不再弹窗
+            if let error = error as NSError?, error.code == NSURLErrorCancelled { return }
             // 手动检查任何结果都要有反馈，不能静默失败
             func fail(_ reason: String) {
                 guard force else { return }
@@ -114,7 +129,31 @@ final class UpdateChecker {
                 self.present(version: currentVersion, build: best.build,
                              notes: notes, downloadURL: best.download)
             }
-        }.resume()
+        }
+        currentTask = task
+        task.resume()
+    }
+
+    private func presentLoading() {
+        guard let top = topViewController(), loadingAlert == nil else { return }
+        let alert = UIAlertController(title: "检查更新", message: "正在连接 GitHub…",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { [weak self] _ in
+            self?.currentTask?.cancel()
+            self?.isChecking = false
+        })
+        loadingAlert = alert
+        top.present(alert, animated: true)
+    }
+
+    /// 先关掉「正在检查」再弹结果，避免两个弹窗叠在一起弹不出来。
+    private func dismissLoading(then present: @escaping () -> Void) {
+        if let loadingAlert {
+            self.loadingAlert = nil
+            loadingAlert.dismiss(animated: true, completion: present)
+        } else {
+            present()
+        }
     }
 
     /// 资产/tag 与当前版本线匹配时返回 build 号，否则 nil。
@@ -140,14 +179,24 @@ final class UpdateChecker {
     }
 
     private func presentMessage(title: String, message: String) {
-        guard let top = topViewController() else { return }
-        let alert = UIAlertController(title: title, message: message,
-                                      preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "好", style: .default))
-        top.present(alert, animated: true)
+        dismissLoading { [weak self] in
+            guard let self, let top = self.topViewController() else { return }
+            let alert = UIAlertController(title: title, message: message,
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "好", style: .default))
+            top.present(alert, animated: true)
+        }
     }
 
     private func present(version: String, build: Int, notes: String?, downloadURL: String) {
+        dismissLoading { [weak self] in
+            guard let self else { return }
+            self.presentUpdate(version: version, build: build, notes: notes,
+                               downloadURL: downloadURL)
+        }
+    }
+
+    private func presentUpdate(version: String, build: Int, notes: String?, downloadURL: String) {
         guard let top = topViewController() else { return }
         let msg = (notes?.isEmpty == false) ? notes! : "新版本 \(version) build \(build) 已发布。"
         let alert = UIAlertController(title: "发现新版本 \(version)-build\(build)",
