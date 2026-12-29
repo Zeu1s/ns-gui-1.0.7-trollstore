@@ -40,6 +40,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         window.makeKeyAndVisible()
         self.window = window
+        // 启动后查 GitHub Release，有新版弹窗跳巨魔安装（每天最多一次）。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            UpdateChecker.shared.check()
+        }
         NodeSeekTouchIntentFilter.shared.install(on: window)
     }
 
