@@ -826,7 +826,6 @@ class PostDetailViewController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        saveReadingProgress()
         let wasRemovedFromNavigationStack = navigationController?.viewControllers.contains(self) == false
         guard wasRemovedFromNavigationStack || isBeingDismissed || navigationController?.isBeingDismissed == true else {
             return
@@ -848,35 +847,6 @@ class PostDetailViewController: UIViewController {
         floatingReplyButtonContainer.syncFrame(with: replyButtonAnchorView)
         // syncFrame 会把块贴回屏幕边缘，收纳态要在它之后重新挪出去。
         applyFloatingDockState(animated: false)
-    }
-
-    /// 阅读进度：离开时记页码与当前可见第一楼锚点，功能中心可续读。
-    func saveReadingProgress() {
-        guard let header = currentHeaderContent else { return }
-        var anchorID: String?
-        if let visible = tableNode.view.indexPathsForVisibleRows?.sorted().first {
-            let rows = detailRows
-            if rows.indices.contains(visible.row), case .comment(let index, _) = rows[visible.row],
-               comments.indices.contains(index) {
-                anchorID = comments[index].anchorID
-            }
-        }
-        ReadingProgressStore.shared.save(
-            postID: header.postID, title: header.title, page: currentPage, anchorID: anchorID)
-    }
-
-    /// 离线缓存：主楼 + 已加载楼层 HTML 落盘。
-    func saveOfflineCache() {
-        guard let header = currentHeaderContent else { return }
-        OfflinePostStore.shared.save(OfflinePost(
-            postID: header.postID,
-            title: header.title,
-            authorName: header.authorName,
-            contentHTML: header.contentHTML,
-            commentsHTML: comments.map { "<p><b>\($0.authorName)</b> \($0.floorText ?? "")</p>" + $0.contentHTML },
-            savedAt: Date()
-        ))
-        showToast(message: "已缓存离线（\(comments.count) 楼）")
     }
 
     @objc func restrictedPostBackTapped() {
@@ -944,12 +914,6 @@ class PostDetailViewController: UIViewController {
             self.reloadTableData()
             self.configureNavigationItems()
         }
-        let offlineAction = UIAction(
-            title: "缓存离线",
-            image: UIImage(systemName: "arrow.down.circle")
-        ) { [weak self] _ in
-            self?.saveOfflineCache()
-        }
         let reportAction = UIAction(
             title: "举报",
             image: UIImage(systemName: "exclamationmark.bubble")
@@ -960,7 +924,7 @@ class PostDetailViewController: UIViewController {
 
         moreButton = UIBarButtonItem(
             image: UIImage(systemName: "ellipsis.circle"),
-            menu: UIMenu(children: [refreshAction, onlyAuthorAction, threadedAction, offlineAction, copyLinkAction, shareAction, reportAction])
+            menu: UIMenu(children: [refreshAction, onlyAuthorAction, threadedAction, copyLinkAction, shareAction, reportAction])
         )
         moreButton?.accessibilityLabel = "更多"
 

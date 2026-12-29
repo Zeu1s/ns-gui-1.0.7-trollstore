@@ -2,7 +2,7 @@
 //  FeaturePackStores.swift
 //  nodeseek
 //
-//  功能补齐包的本地存储：草稿箱、阅读进度、离线缓存、关键词屏蔽、
+//  功能补齐包的本地存储：草稿箱、关键词屏蔽、
 //  抽奖跟踪、@ 候选人。全部本地落盘，不依赖站点接口。
 //
 
@@ -55,95 +55,15 @@ final class DraftStore {
     }
 }
 
-// MARK: - 阅读进度
+// MARK: - 已删功能旧数据清理
 
-struct ReadingProgress: Codable, Equatable {
-    let postID: String
-    var title: String
-    var page: Int
-    var anchorID: String?
-    var updatedAt: Date
-}
-
-final class ReadingProgressStore {
-    static let shared = ReadingProgressStore()
-    private let defaultsKey = "featurepack.readingProgress.v1"
-    private init() {}
-
-    func all() -> [ReadingProgress] {
-        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
-              let items = try? JSONDecoder().decode([ReadingProgress].self, from: data) else { return [] }
-        return items.sorted { $0.updatedAt > $1.updatedAt }
-    }
-
-    func progress(for postID: String) -> ReadingProgress? {
-        all().first { $0.postID == postID }
-    }
-
-    func save(postID: String, title: String, page: Int, anchorID: String?) {
-        guard page > 1 || anchorID != nil else { return }
-        var items = all().filter { $0.postID != postID }
-        items.append(ReadingProgress(postID: postID, title: title, page: page, anchorID: anchorID, updatedAt: Date()))
-        let capped = Array(items.sorted { $0.updatedAt > $1.updatedAt }.prefix(100))
-        if let data = try? JSONEncoder().encode(capped) {
-            UserDefaults.standard.set(data, forKey: defaultsKey)
+/// 离线缓存与阅读进度已删除：启动时清掉旧版本留下的本地数据，不留残留。
+enum FeaturePackLegacyCleanup {
+    static func run() {
+        UserDefaults.standard.removeObject(forKey: "featurepack.readingProgress.v1")
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            try? FileManager.default.removeItem(at: docs.appendingPathComponent("OfflinePosts", isDirectory: true))
         }
-    }
-
-    func remove(postID: String) {
-        let items = all().filter { $0.postID != postID }
-        if let data = try? JSONEncoder().encode(items) {
-            UserDefaults.standard.set(data, forKey: defaultsKey)
-        }
-    }
-}
-
-// MARK: - 离线缓存
-
-struct OfflinePost: Codable, Equatable {
-    let postID: String
-    var title: String
-    var authorName: String
-    var contentHTML: String
-    var commentsHTML: [String]
-    var savedAt: Date
-}
-
-/// 离线缓存：详情页「缓存离线」把主楼与已加载楼层 HTML 落盘，
-/// 离线列表点开用本地 HTML 阅读（断网可读，不含图片原图）。
-final class OfflinePostStore {
-    static let shared = OfflinePostStore()
-    private init() {}
-
-    private var directory: URL {
-        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("OfflinePosts", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    func all() -> [OfflinePost] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        return files.compactMap { url in
-            guard url.pathExtension == "json",
-                  let data = try? Data(contentsOf: url) else { return nil }
-            return try? JSONDecoder().decode(OfflinePost.self, from: data)
-        }.sorted { $0.savedAt > $1.savedAt }
-    }
-
-    func save(_ post: OfflinePost) {
-        let url = directory.appendingPathComponent("\(post.postID).json")
-        if let data = try? JSONEncoder().encode(post) {
-            try? data.write(to: url, options: .atomic)
-        }
-    }
-
-    func remove(postID: String) {
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(postID).json"))
-    }
-
-    func contains(postID: String) -> Bool {
-        FileManager.default.fileExists(atPath: directory.appendingPathComponent("\(postID).json").path)
     }
 }
 

@@ -17,6 +17,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         AppLog.installUncaughtExceptionHandler()
+        FeaturePackLegacyCleanup.run()
         AppCrashReporter.install()
         // 尽早开始编译隐藏 WebView 的子资源拦截规则：规则只能在 WKWebView
         // 创建前挂上，而编译是异步的。Splash 那 1.65 秒足够它落地，

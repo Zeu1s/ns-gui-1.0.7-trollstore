@@ -363,7 +363,7 @@ class SettingsViewController: UITableViewController {
         case .featurePack:
             let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
             cell.textLabel?.text = "功能中心"
-            cell.detailTextLabel?.text = "草稿箱、离线缓存、邀请码、抽奖、交易工具等"
+            cell.detailTextLabel?.text = "草稿箱、邀请码、抽奖、交易工具等"
             cell.detailTextLabel?.textColor = .secondaryLabel
             cell.imageView?.image = UIImage(systemName: "square.grid.2x2")
             cell.accessoryType = .disclosureIndicator
