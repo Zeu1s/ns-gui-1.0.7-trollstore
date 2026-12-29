@@ -1121,7 +1121,7 @@ final class CommentCellNode: ASCellNode, ThemeRefreshableNode {
 /// 作者头衔徽章样式：按站点 CSS 原表还原（append.css / style-*.css 抓取，见 ns-site-badges-icons.md）。
 /// 站点无深色模式变体：固定色在两模式同值；只有未知类名的默认徽章跟随系统文字色，
 /// 对应站点的 `border/color: var(--text-color)`，暗黑下自动变浅。
-/// 渐变底用 CAGradientLayer 子层（AuthorBadgeNode），不用背景图拉伸，避免渐变停靠点被压到两端。
+/// 渐变底按实际尺寸渲染成背景图（AuthorBadgeNode），不用子层盖文字、不用拉伸压缩停靠点。
 enum AuthorBadgeStyle {
     struct Style {
         struct Gradient {
@@ -1332,56 +1332,56 @@ enum AuthorBadgeStyle {
     }
 }
 
-/// 带渐变底的徽章节点：CAGradientLayer 作为最底层子层随 bounds 拉伸，
-/// 内缩一个描边宽，避免渐变盖住描边。纯色/透明底时不建渐变层。
+/// 带渐变底的徽章节点：渐变渲染成背景图（setBackgroundImage），不用子层。
+/// ASButtonNode 标题画在节点自身 layer 的 contents 里，任何子层都盖在文字上方，
+/// 之前用 CAGradientLayer 子层导致渐变徽章（role-arrange「公关策划」等）文字被盖住。
+/// 背景图节点在标题之下；按实际 bounds 渲染，避免拉伸压缩渐变停靠点。
 final class AuthorBadgeNode: ASButtonNode {
-    private var gradientLayer: CAGradientLayer?
     private var gradientSpec: AuthorBadgeStyle.Style.Gradient?
+    private var renderedGradientSize: CGSize = .zero
 
     func setGradient(_ gradient: AuthorBadgeStyle.Style.Gradient) {
         gradientSpec = gradient
-        applyGradientLayer()
+        renderedGradientSize = .zero
+        renderGradientBackgroundIfNeeded()
     }
 
     func clearGradient() {
         gradientSpec = nil
-        gradientLayer?.removeFromSuperlayer()
-        gradientLayer = nil
-    }
-
-    override func didLoad() {
-        super.didLoad()
-        applyGradientLayer()
+        renderedGradientSize = .zero
+        setBackgroundImage(nil, for: .normal)
     }
 
     override func layout() {
         super.layout()
-        layoutGradientLayer()
+        renderGradientBackgroundIfNeeded()
     }
 
-    private func applyGradientLayer() {
-        // 未加载时只记规格，didLoad 后再建层，避免提前触碰 layer 强制加载。
-        guard let gradientSpec, isNodeLoaded else { return }
-        let gradientLayer = self.gradientLayer ?? CAGradientLayer()
-        gradientLayer.colors = gradientSpec.colors.map { $0.cgColor }
-        gradientLayer.locations = gradientSpec.locations
-        let points = Self.gradientPoints(angleDegrees: gradientSpec.angleDegrees)
-        gradientLayer.startPoint = points.start
-        gradientLayer.endPoint = points.end
-        if gradientLayer.superlayer == nil {
-            layer.insertSublayer(gradientLayer, at: 0)
+    private func renderGradientBackgroundIfNeeded() {
+        guard let gradientSpec else { return }
+        let size = bounds.size
+        guard size.width > 0, size.height > 0, size != renderedGradientSize else { return }
+        renderedGradientSize = size
+        setBackgroundImage(Self.gradientImage(spec: gradientSpec, size: size, cornerRadius: cornerRadius, borderWidth: borderWidth), for: .normal)
+    }
+
+    private static func gradientImage(spec: AuthorBadgeStyle.Style.Gradient, size: CGSize, cornerRadius: CGFloat, borderWidth: CGFloat) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let rect = CGRect(origin: .zero, size: size).insetBy(dx: borderWidth, dy: borderWidth)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: max(cornerRadius - borderWidth, 0))
+            path.addClip()
+            let colors = spec.colors.map { $0.cgColor } as CFArray
+            guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: spec.locations?.map { CGFloat(truncating: $0) }) else { return }
+            let points = gradientPoints(angleDegrees: spec.angleDegrees)
+            let start = CGPoint(x: rect.minX + points.start.x * rect.width, y: rect.minY + points.start.y * rect.height)
+            let end = CGPoint(x: rect.minX + points.end.x * rect.width, y: rect.minY + points.end.y * rect.height)
+            context.cgContext.drawLinearGradient(gradient, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
         }
-        self.gradientLayer = gradientLayer
-        layoutGradientLayer()
     }
 
-    private func layoutGradientLayer() {
-        guard let gradientLayer else { return }
-        gradientLayer.frame = bounds.insetBy(dx: borderWidth, dy: borderWidth)
-        gradientLayer.cornerRadius = max(cornerRadius - borderWidth, 0)
-    }
-
-    /// CSS 角度（0deg 朝上、顺时针）换算为图层单位坐标（y 向下）的起止点。
+    /// CSS 角度（0deg 朝上、顺时针）换算为单位坐标（y 向下）的起止点。
     private static func gradientPoints(angleDegrees: CGFloat) -> (start: CGPoint, end: CGPoint) {
         let radians = angleDegrees * .pi / 180
         let dx = sin(radians) / 2
