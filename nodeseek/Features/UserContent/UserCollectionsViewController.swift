@@ -352,7 +352,7 @@ final class UserCollectionsViewController: UIViewController {
             nodeName: resolvedSummary?.nodeName ?? cached?.nodeName,
             replyCount: counts.reply ?? 0,
             viewCount: counts.view ?? 0,
-            lastActivityText: record.lastActivityText,
+            lastActivityText: resolvedSummary?.lastActivityText ?? cached?.lastActivityText ?? record.lastActivityText,
             avatarURL: resolvedSummary?.avatarURL ?? record.avatarURL ?? cached?.avatarURL,
             authorProfileURL: resolvedSummary?.authorProfileURL ?? cached?.authorProfileURL,
             authorBadgeTexts: resolvedSummary?.authorBadgeTexts ?? []
@@ -365,10 +365,21 @@ final class UserCollectionsViewController: UIViewController {
     /// 作者、头像、板块名一概没有，所以每行都必须抓一次整页详情才能显示东西。
     /// 原来进页面就把当页记录一次性全丢进去：真机日志里 63 个帖子、73 次请求，
     /// 排速队列堆到 18 深、单条最长等 40.8 秒。改成按需，一屏也就八行。
+    /// 缓存还新鲜（6 小时内）且浏览数已确知，就不再逐帖重抓：
+    /// 此前每次打开都全量排队刷新，缓存等于白存。
+    private func hasFreshCache(for record: UserCollectionRecord) -> Bool {
+        guard let cached = UserContentMetadataCache.shared.entry(ownerUID: ownerUID, postID: record.postID),
+              cached.viewCount != nil else { return false }
+        return Date().timeIntervalSince1970 - cached.updatedAt < 6 * 3600
+    }
+
     private func requestSummaryIfNeeded(for record: UserCollectionRecord) {
         guard displayMode == .content,
               resolvedPostSummaries[record.postID] == nil,
-              summaryRequests.contains(record.postID) == false else { return }
+              summaryRequests.contains(record.postID) == false,
+              hasFreshCache(for: record) == false,
+              // 私有/读不到的帖子 7 天内不再排队重抓，拖住能补的行。
+              MetadataFetchCooldown.isCoolingDown(postID: "\(record.postID)") == false else { return }
         summaryRequests.insert(record.postID)
 
         let counts = knownCounts(for: record)
@@ -385,7 +396,12 @@ final class UserCollectionsViewController: UIViewController {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.summaryRequests.remove(record.postID)
-                guard self.displayMode == .content, let summary else { return }
+                guard let summary else {
+                    // 私有/受限/临时失败都先冷却 7 天，不反复排队。
+                    MetadataFetchCooldown.markFailed(postID: "\(record.postID)")
+                    return
+                }
+                guard self.displayMode == .content else { return }
                 self.resolvedPostSummaries[record.postID] = summary
                 // 补到的落盘，下次打开先显缓存。计数只存确有其数的：
                 // 0 分不清真假，存了会把假 0 固化下来。
@@ -400,9 +416,17 @@ final class UserCollectionsViewController: UIViewController {
                         avatarURLString: summary.avatarURL?.absoluteString,
                         authorProfileURLString: summary.authorProfileURL?.absoluteString,
                         nodeName: summary.nodeName,
+                        lastActivityText: summary.lastActivityText,
                         updatedAt: Date().timeIntervalSince1970
                     )
                 )
+                // 补完仍没有浏览数（详情没给/读不到）同样冷却；
+                // 补齐了就清掉旧的失败记录。
+                if let view = known.view, view > 0 {
+                    MetadataFetchCooldown.clear(postID: "\(record.postID)")
+                } else {
+                    MetadataFetchCooldown.markFailed(postID: "\(record.postID)")
+                }
                 guard let row = self.records.firstIndex(where: { $0.postID == record.postID }) else { return }
                 self.tableNode.reloadRows(at: [IndexPath(row: row, section: 0)], with: .none)
             }

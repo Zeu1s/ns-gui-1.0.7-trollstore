@@ -1251,7 +1251,13 @@ fileprivate func decodePostDataJSON(in html: String) -> [String: Any]? {
 
 fileprivate func decodePostDataExtras(in html: String) -> PostDataExtras? {
     guard let json = decodePostDataJSON(in: html) else { return nil }
-    let views = (json["views"] as? NSNumber)?.intValue
-    let categoryWord = json["categoryWord"] as? String
+    // views/categoryWord 在 postData 内层（真实页面样本验证：顶层只有
+    // user/allCategory/postData 等键）；此前读顶层永远是 nil，
+    // 浏览数从没补到过。顶层保留兜底，防站点改结构时全丢。
+    let postData = json["postData"] as? [String: Any]
+    let views = (postData?["views"] as? NSNumber)?.intValue
+        ?? (json["views"] as? NSNumber)?.intValue
+    let categoryWord = postData?["categoryWord"] as? String
+        ?? json["categoryWord"] as? String
     return PostDataExtras(views: views, categoryWord: categoryWord)
 }

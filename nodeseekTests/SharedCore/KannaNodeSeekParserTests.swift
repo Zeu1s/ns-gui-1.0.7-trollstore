@@ -726,6 +726,10 @@ struct KannaNodeSeekParserTests {
         #expect(detail.avatarURL?.path == "/avatar/34378.png")
         #expect(detail.authorProfileURL?.absoluteString == "https://www.nodeseek.com/space/34378#/general")
         #expect(detail.metadataText == "36min ago · 日常")
+        // views 在 temp-script 的 postData 内层（样本值 1162），
+        // 读顶层会永远为 nil，主题帖/历史的浏览数就补不到。
+        #expect(detail.viewCountFromDetail == 1162)
+        #expect(detail.categoryWord == "日常")
         #expect(detail.contentHTML.contains("cdn.nodeimage.com"))
         #expect(detail.contentHTML.contains("喊上你的五指小姐姐一起抢吧"))
         #expect(detail.comments.count == 10)

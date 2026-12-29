@@ -184,6 +184,10 @@ final class RecentVisitedPostsViewController: UIViewController {
         if resolvedPostSummaries[record.postID] != nil {
             return false
         }
+        // 私有/读不到的帖子冷却 7 天，不进补抓队列拖住能补的行。
+        if MetadataFetchCooldown.isCoolingDown(postID: record.postID) {
+            return false
+        }
         let authorMissing = record.authorName?
             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
         return record.avatarURL == nil
@@ -211,59 +215,63 @@ final class RecentVisitedPostsViewController: UIViewController {
         let pending = candidates.filter { needsMetadata($0) }
         guard pending.isEmpty == false else { return }
         Task { [weak self] in
-            var summaries: [String: PostSummary] = [:]
-            var start = 0
-            while start < pending.count {
-                // 站点实测限制是"每过 2 秒才能试一次"。此前一批并发 4、批间只隔
-                // 1.2 秒，等于约 3.3 请求/秒 —— 超出限制 6 倍多，一次会话打出
-                // 141 次详情请求、130 次 429，并把后面所有 WebView 操作一起拖死。
-                // 元数据只是头像和板块名，改成逐条 + 2.2 秒。
-                let end = min(start + 1, pending.count)
-                let batch = Array(pending[start..<end])
-                await withTaskGroup(of: (String, PostSummary?).self) { group in
-                    for record in batch {
-                        group.addTask {
-                            let summary = await PostSummaryResolver.shared.resolveHistoryMetadata(
-                                postID: record.postID,
-                                title: record.title,
-                                fallbackViewCount: record.viewCount,
-                                fallbackReplyCount: record.replyCount
-                            )
-                            return (record.postID, summary)
-                        }
-                    }
-                    for await (postID, summary) in group {
-                        if let summary {
-                            summaries[postID] = summary
-                        }
-                    }
+            for (index, record) in pending.enumerated() {
+                guard let self else { return }
+                // 代次作废只停后续调度：已补到的照常落盘上屏，
+                // 不再整批作废（此前切走/刷新就全丢，永远补不齐）。
+                if index > 0, self.metadataRefreshGeneration != generation {
+                    return
                 }
-                start = end
-                if start < pending.count {
+                // 站点实测限制是"每过 2 秒才能试一次"，逐条 + 2.2 秒间隔。
+                if index > 0 {
                     try? await Task.sleep(nanoseconds: 2_200_000_000)
                 }
-            }
-            guard let self, self.metadataRefreshGeneration == generation else { return }
-            let refreshedRecords = self.records.map { record in
-                guard let summary = summaries[record.postID] else { return record }
-                return VisitedPostRecord(
+                let summary = await PostSummaryResolver.shared.resolveHistoryMetadata(
                     postID: record.postID,
                     title: record.title,
-                    url: record.url,
-                    visitedAt: record.visitedAt,
-                    avatarURL: summary.avatarURL ?? record.avatarURL,
-                    viewCount: max(summary.viewCount, record.viewCount),
-                    replyCount: max(summary.replyCount, record.replyCount),
-                    nodeName: summary.nodeName ?? record.nodeName,
-                    authorName: summary.authorName.isEmpty ? record.authorName : summary.authorName,
-                    authorProfileURL: summary.authorProfileURL ?? record.authorProfileURL
+                    fallbackViewCount: record.viewCount,
+                    fallbackReplyCount: record.replyCount
                 )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    guard let summary else {
+                        MetadataFetchCooldown.markFailed(postID: record.postID)
+                        return
+                    }
+                    self.resolvedPostSummaries[record.postID] = summary
+                    // 补一条存一条、刷一行，不等整批跑完。
+                    let current = self.records.first { $0.postID == record.postID } ?? record
+                    let updated = VisitedPostRecord(
+                        postID: current.postID,
+                        title: current.title,
+                        url: current.url,
+                        visitedAt: current.visitedAt,
+                        avatarURL: summary.avatarURL ?? current.avatarURL,
+                        viewCount: max(summary.viewCount, current.viewCount),
+                        replyCount: max(summary.replyCount, current.replyCount),
+                        nodeName: summary.nodeName ?? current.nodeName,
+                        authorName: summary.authorName.isEmpty ? current.authorName : summary.authorName,
+                        authorProfileURL: summary.authorProfileURL ?? current.authorProfileURL
+                    )
+                    self.visitedStore.updateMetadata([updated])
+                    if let row = self.records.firstIndex(where: { $0.postID == record.postID }) {
+                        self.records[row] = updated
+                    }
+                    // 补完仍缺关键字段（私有/受限帖常见）就冷却，
+                    // 补齐了清掉旧失败记录。
+                    let stillMissing = updated.avatarURL == nil
+                        || updated.nodeName == nil
+                        || (updated.authorName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                        || updated.authorProfileURL == nil
+                        || updated.viewCount == 0
+                    if stillMissing {
+                        MetadataFetchCooldown.markFailed(postID: record.postID)
+                    } else {
+                        MetadataFetchCooldown.clear(postID: record.postID)
+                    }
+                    self.renderRecordsPreservingViewport()
+                }
             }
-            guard refreshedRecords != self.records else { return }
-            self.resolvedPostSummaries.merge(summaries) { _, new in new }
-            self.visitedStore.updateMetadata(refreshedRecords)
-            self.records = refreshedRecords
-            self.renderRecordsPreservingViewport()
         }
     }
 

@@ -193,6 +193,8 @@ final class UserContentMetadataCache {
         var avatarURLString: String?
         var authorProfileURLString: String?
         var nodeName: String?
+        /// 最后回复那行（作者 · 时间）。可选字段，旧缓存 JSON 没有它也能解码。
+        var lastActivityText: String?
         var updatedAt: Double
 
         var avatarURL: URL? { avatarURLString.flatMap(URL.init(string:)) }
@@ -225,6 +227,7 @@ final class UserContentMetadataCache {
         merged.avatarURLString = newEntry.avatarURLString ?? merged.avatarURLString
         merged.authorProfileURLString = newEntry.authorProfileURLString ?? merged.authorProfileURLString
         merged.nodeName = newEntry.nodeName ?? merged.nodeName
+        merged.lastActivityText = newEntry.lastActivityText ?? merged.lastActivityText
         merged.updatedAt = newEntry.updatedAt
         bucket["\(postID)"] = merged
         if bucket.count > Self.maximumEntryCount {
@@ -261,5 +264,59 @@ final class UserContentMetadataCache {
 
     private static func defaultsKey(ownerUID: Int) -> String {
         "UserContent.metadataCache.\(ownerUID)"
+    }
+}
+
+/// 列表补抓失败冷却表（历史 / 主题帖 / 收藏共用）。
+///
+/// 私有化、阅读受限的帖子补不到元数据是正常情况，不该每次进列表都
+/// 排队重抓拖住能补的行；网络临时失败也一样先歇着。失败记时间落盘，
+/// 7 天内不再进补抓队列，过期自动重试，不永久放弃。
+nonisolated enum MetadataFetchCooldown {
+    private static let defaultsKey = "nodeseek.metadataFetchCooldown"
+    private static let cooldown: TimeInterval = 7 * 24 * 3600
+    private static let capacity = 600
+    private static let lock = NSLock()
+
+    static func isCoolingDown(postID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let failedAt = currentDictionary()[postID] else { return false }
+        return Date().timeIntervalSince1970 - failedAt < cooldown
+    }
+
+    static func markFailed(postID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var values = currentDictionary()
+        values[postID] = Date().timeIntervalSince1970
+        if values.count > capacity {
+            values = Dictionary(
+                uniqueKeysWithValues: values.sorted { $0.value > $1.value }
+                    .prefix(capacity)
+                    .map { ($0.key, $0.value) }
+            )
+        }
+        UserDefaults.standard.set(values, forKey: defaultsKey)
+    }
+
+    /// 补抓成功且关键字段齐了，冷却作废。
+    static func clear(postID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var values = currentDictionary()
+        guard values.removeValue(forKey: postID) != nil else { return }
+        UserDefaults.standard.set(values, forKey: defaultsKey)
+    }
+
+    /// 调用方必须已持有 lock；顺带清掉过期条目。
+    private static func currentDictionary() -> [String: Double] {
+        let stored = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Double] ?? [:]
+        let cutoff = Date().timeIntervalSince1970 - cooldown
+        let fresh = stored.filter { $0.value > cutoff }
+        if fresh.count != stored.count {
+            UserDefaults.standard.set(fresh, forKey: defaultsKey)
+        }
+        return fresh
     }
 }

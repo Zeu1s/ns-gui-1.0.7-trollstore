@@ -306,7 +306,7 @@ final class UserDiscussionsViewController: UIViewController {
             replyCount: counts.reply ?? 0,
             viewCount: counts.view ?? 0,
             createdAtText: record.createdAtText,
-            lastActivityText: resolvedSummary?.lastActivityText ?? record.lastActivityText,
+            lastActivityText: resolvedSummary?.lastActivityText ?? cached?.lastActivityText ?? record.lastActivityText,
             avatarURL: resolvedSummary?.avatarURL ?? record.avatarURL ?? cached?.avatarURL ?? fallbackAccount?.avatarURL,
             authorProfileURL: resolvedSummary?.authorProfileURL ?? cached?.authorProfileURL ?? fallbackAccount?.profileURL,
             authorBadgeTexts: resolvedSummary?.authorBadgeTexts ?? []
@@ -317,10 +317,21 @@ final class UserDiscussionsViewController: UIViewController {
     /// 此前是整页全部记录一起补、全部补完才统一上屏——串行排速下排在最后的帖子
     /// 要等十几秒，第一屏也跟着看不到任何更新；收藏页实测同款问题后已改按需
     /// （63 帖 73 次请求、队列 18 深、单条最长 40.8 秒 → 一屏约 8 行），这里对齐。
+    /// 缓存还新鲜（6 小时内）且浏览数已确知，就不再逐帖重抓：
+    /// 此前每次打开都全量排队刷新，缓存等于白存。
+    private func hasFreshCache(for record: UserDiscussionRecord) -> Bool {
+        guard let cached = UserContentMetadataCache.shared.entry(ownerUID: ownerUID, postID: record.postID),
+              cached.viewCount != nil else { return false }
+        return Date().timeIntervalSince1970 - cached.updatedAt < 6 * 3600
+    }
+
     private func requestSummaryIfNeeded(for record: UserDiscussionRecord) {
         guard displayMode == .content,
               resolvedPostSummaries[record.postID] == nil,
-              summaryRequests.contains(record.postID) == false else { return }
+              summaryRequests.contains(record.postID) == false,
+              hasFreshCache(for: record) == false,
+              // 私有/读不到的帖子 7 天内不再排队重抓，拖住能补的行。
+              MetadataFetchCooldown.isCoolingDown(postID: "\(record.postID)") == false else { return }
         summaryRequests.insert(record.postID)
         let counts = knownCounts(for: record)
         let fallbackViewCount = counts.view ?? 0
@@ -335,7 +346,12 @@ final class UserDiscussionsViewController: UIViewController {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.summaryRequests.remove(record.postID)
-                guard self.displayMode == .content, let summary else { return }
+                guard let summary else {
+                    // 私有/受限/临时失败都先冷却 7 天，不反复排队。
+                    MetadataFetchCooldown.markFailed(postID: "\(record.postID)")
+                    return
+                }
+                guard self.displayMode == .content else { return }
                 self.resolvedPostSummaries[record.postID] = summary
                 // 补到的落盘，下次打开先显缓存。计数只存确有其数的：
                 // 0 分不清真假，存了会把假 0 固化下来。
@@ -350,9 +366,17 @@ final class UserDiscussionsViewController: UIViewController {
                         avatarURLString: summary.avatarURL?.absoluteString,
                         authorProfileURLString: summary.authorProfileURL?.absoluteString,
                         nodeName: summary.nodeName,
+                        lastActivityText: summary.lastActivityText,
                         updatedAt: Date().timeIntervalSince1970
                     )
                 )
+                // 补完仍没有浏览数（详情没给/读不到）同样冷却；
+                // 补齐了就清掉旧的失败记录。
+                if let view = known.view, view > 0 {
+                    MetadataFetchCooldown.clear(postID: "\(record.postID)")
+                } else {
+                    MetadataFetchCooldown.markFailed(postID: "\(record.postID)")
+                }
                 guard let row = self.records.firstIndex(where: { $0.postID == record.postID }) else { return }
                 self.tableNode.reloadRows(at: [IndexPath(row: row, section: 0)], with: .none)
             }
