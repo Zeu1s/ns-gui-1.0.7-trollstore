@@ -37,6 +37,45 @@ nonisolated struct AccountResponse: Equatable, Sendable {
     }
 }
 
+// nodeSeekUID 与解析器放在 SharedCore：CurrentAccountStore（SharedCore）要用，
+// 此前定义在 Features 层导致 SPM 的 SharedCore 单独构建时找不到符号。
+extension AccountResponse {
+    nonisolated var nodeSeekUID: Int? {
+        guard let profileURL else { return nil }
+        return NodeSeekUserIDResolver.uid(from: profileURL)
+    }
+}
+
+enum NodeSeekUserIDResolver {
+    nonisolated static func uid(from url: URL) -> Int? {
+        let components = url.pathComponents
+        if let profileIndex = components.firstIndex(where: { $0 == "space" || $0 == "user" }) {
+            let idIndex = components.index(after: profileIndex)
+            if idIndex < components.endIndex, let userID = Int(components[idIndex]), userID > 0 {
+                return userID
+            }
+        }
+        if let last = components.last,
+           last.count > 1,
+           last.hasPrefix("n"),
+           last.dropFirst().allSatisfy({ $0.isNumber }),
+           let userID = Int(last.dropFirst()),
+           userID > 0 {
+            return userID
+        }
+
+        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        for key in ["uid", "user_id", "userId", "member_id", "memberId", "id"] {
+            if let value = queryItems.first(where: { $0.name == key })?.value,
+               let userID = Int(value),
+               userID > 0 {
+                return userID
+            }
+        }
+        return nil
+    }
+}
+
 nonisolated struct PostSummary: Equatable, Sendable {
     let id: String
     let title: String
