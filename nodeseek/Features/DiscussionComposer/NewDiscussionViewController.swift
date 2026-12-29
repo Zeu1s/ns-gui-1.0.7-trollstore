@@ -86,6 +86,7 @@ final class NewDiscussionViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         configureNavigation()
+        editorTextView.draftKey = "new-discussion"
         configureForm()
         updateCategoryButtonTitle()
         updateVisibilityButtonTitle()
@@ -794,6 +795,7 @@ extension NewDiscussionViewController: UITextFieldDelegate, UITextViewDelegate {
     }
 
     func textViewDidChange(_ textView: UITextView) {
+        editorTextView.draftTitle = titleField.text ?? ""
         editorPlaceholderLabel.isHidden = textView.text.isEmpty == false
     }
 }

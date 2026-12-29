@@ -44,9 +44,66 @@ extension PostDetailViewController {
 
     private func threadedCommentRows() -> [(index: Int, depth: Int)] {
         if let cachedThreadedRows { return cachedThreadedRows }
-        let result = comments.indices.map { (index: $0, depth: 0) }
+        // 关键词屏蔽（本地）先过滤，再按只看楼主过滤。
+        var visible = comments.indices.filter { index in
+            KeywordBlockStore.shared.isBlocked(text: comments[index].contentHTML) == false
+        }
+        if showsOnlyAuthor {
+            visible = visible.filter { comments[$0].isPoster }
+        }
+        let result: [(index: Int, depth: Int)]
+        if showsThreadedComments {
+            result = Self.threadedRows(visible: visible, comments: comments)
+        } else {
+            result = visible.map { (index: $0, depth: 0) }
+        }
         cachedThreadedRows = result
         return result
+    }
+
+    /// 楼中楼：引用了某楼的回复排到该楼下面（递归，深度上限 3），
+    /// 其余按原顺序。引用关系来自正文里的楼层锚点链接。
+    static func threadedRows(visible: [Int], comments: [Comment]) -> [(index: Int, depth: Int)] {
+        let visibleSet = Set(visible)
+        var indexByAnchor: [String: Int] = [:]
+        for index in visible {
+            if let anchor = comments[index].anchorID { indexByAnchor[anchor] = index }
+            if let floor = comments[index].floorText {
+                indexByAnchor[floor.trimmingCharacters(in: CharacterSet(charactersIn: "# "))] = index
+            }
+        }
+        var children: [Int: [Int]] = [:]
+        var roots: [Int] = []
+        for index in visible {
+            var parent: Int?
+            for anchorID in CommentReplyReferenceResolver.referencedAnchorIDs(in: comments[index].contentHTML) {
+                if let candidate = indexByAnchor[anchorID], candidate != index, visibleSet.contains(candidate) {
+                    parent = candidate
+                    break
+                }
+            }
+            if let parent {
+                children[parent, default: []].append(index)
+            } else {
+                roots.append(index)
+            }
+        }
+        var rows: [(index: Int, depth: Int)] = []
+        var emitted = Set<Int>()
+        func emit(_ index: Int, depth: Int) {
+            guard emitted.contains(index) == false else { return }
+            emitted.insert(index)
+            rows.append((index: index, depth: min(depth, 3)))
+            for child in children[index] ?? [] {
+                emit(child, depth: depth + 1)
+            }
+        }
+        for root in roots { emit(root, depth: 0) }
+        // 环引用等漏网的按原顺序补上，不丢楼。
+        for index in visible where emitted.contains(index) == false {
+            rows.append((index: index, depth: 0))
+        }
+        return rows
     }
 
     var detailRows: [DetailRow] {

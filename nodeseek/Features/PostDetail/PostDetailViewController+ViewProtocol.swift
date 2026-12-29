@@ -631,6 +631,7 @@ extension PostDetailViewController: PostDetailViewProtocol {
         )
         self.pagination = pagination
         self.comments = comments
+        MentionCandidateStore.shared.register(comments.map(\.authorName))
         cachedThreadedRows = nil
         cachedCommentAnchorIndex = nil
         loadedCommentPageRanges = [targetPage: 0..<comments.count]

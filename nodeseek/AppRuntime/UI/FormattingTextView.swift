@@ -25,6 +25,25 @@ final class FormattingTextView: UITextView {
     /// 图片按钮就退化成只能粘贴图片地址。发帖、回复、私信、编辑主题四处都挂了。
     var onPickImage: (() -> Void)?
 
+    /// 草稿 key（发帖/回复帖号/私信对象）。设置后自动保存输入，
+    /// 再次打开且框为空时自动恢复。发送成功后由外层清草稿。
+    var draftKey: String? {
+        didSet { restoreDraftIfNeeded() }
+    }
+    var draftTitle: String = ""
+
+    private func restoreDraftIfNeeded() {
+        guard let draftKey, text.isEmpty,
+              let draft = DraftStore.shared.draft(for: draftKey),
+              draft.body.isEmpty == false else { return }
+        text = draft.body
+    }
+
+    @objc func saveDraftNow() {
+        guard let draftKey else { return }
+        DraftStore.shared.save(key: draftKey, title: draftTitle, body: text)
+    }
+
     /// 仅在用户执行"粘贴"时调用，不会主动读取或监听剪贴板。
     var onPasteImage: ((UIImage) -> Bool)?
 
@@ -66,6 +85,9 @@ final class FormattingTextView: UITextView {
     override init(frame: CGRect, textContainer: NSTextContainer?) {
         super.init(frame: frame, textContainer: textContainer)
         configureFormattingMenu()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(saveDraftNow),
+            name: UITextView.textDidChangeNotification, object: self)
     }
 
     required init?(coder: NSCoder) {
@@ -697,6 +719,38 @@ final class FormattingTextView: UITextView {
         return container
     }
 
+    /// @ 补全：候选来自本帖楼层作者与最近登记的人（站点无公开用户搜索接口）。
+    @objc func insertMention(_ sender: Any?) {
+        let candidates = MentionCandidateStore.shared.candidates(prefix: "")
+        guard candidates.isEmpty == false else {
+            insertText("@")
+            return
+        }
+        guard let presenter = window?.rootViewController else {
+            insertText("@")
+            return
+        }
+        var top = presenter
+        while let presented = top.presentedViewController { top = presented }
+        let alert = UIAlertController(title: "@用户", message: nil, preferredStyle: .actionSheet)
+        for name in candidates.prefix(15) {
+            alert.addAction(UIAlertAction(title: "@\(name)", style: .default) { [weak self] _ in
+                self?.insertText("@\(name) ")
+                self?.becomeFirstResponder()
+            })
+        }
+        alert.addAction(UIAlertAction(title: "手动输入", style: .default) { [weak self] _ in
+            self?.insertText("@")
+            self?.becomeFirstResponder()
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let popover = alert.popoverPresentationController {
+            popover.sourceView = self
+            popover.sourceRect = bounds
+        }
+        top.present(alert, animated: true)
+    }
+
     private func rebuildFormattingToolbar() {
         // toolbarStack 是容器 lazy 初始化的副产物，先碰一次容器，否则这里是 nil。
         _ = formattingToolbar
@@ -716,6 +770,7 @@ final class FormattingTextView: UITextView {
         // 图床排在链接后面：它比代码块常用得多，藏在要横向滑才看见的地方等于没有。
         appendToolbar(title: "图片", action: #selector(insertImageFormatting(_:)), to: stack)
         appendToolbar(title: "表格", action: #selector(insertTableFormatting(_:)), to: stack)
+        appendToolbar(title: "@用户", action: #selector(insertMention(_:)), to: stack)
         appendToolbar(title: "代码块", action: #selector(applyCodeBlockFormatting(_:)), to: stack)
         supplementaryAccessoryItems.forEach { stack.addArrangedSubview(toolbarButton(for: $0)) }
         appendToolbar(title: "预览", action: #selector(togglePreview(_:)), to: stack)
