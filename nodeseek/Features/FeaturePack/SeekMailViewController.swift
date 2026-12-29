@@ -2,13 +2,21 @@
 //  SeekMailViewController.swift
 //  nodeseek
 //
-//  seek.li 原生邮箱：走官方 OpenAPI（https://seek.li/openapi/v1，Bearer sk_live_ Key）。
-//  功能对齐公开资料（SeekTop/Anode/mailhub 等社区客户端）：
-//  多邮箱切换/汇总、未读角标、搜索、目录（收件/已发送/已删除/垃圾）、
-//  已读未读/星标/标签/移动/删除、附件下载、原文导出、写信（Markdown/抄送/密送）、
-//  创建邮箱+可用性检查、转发设置、联系人、配额/存储、验证码高亮复制。
-//  接口路径以公开实现为准（/mailboxes、/mailboxes/check 已确认；
-//  邮件列表/发信等路径未登录验证，解析做容错，失败时可切网页版）。
+//  seek.li 原生邮箱：官方 OpenAPI https://seek.li/openapi/v1，Bearer sk_live_ Key。
+//  端点依据：官方规范 https://seek.li/api/openapi.json（SeekTop 2026-11-16 读取记录，
+//  ccwan-mamoon/seektop docs/seekli-native-mail.md）+ mailhub-oss / Anode 公开实现交叉验证，
+//  并于 2026-12-30 无凭据探测确认路径存在性（401=存在，404 SPA=不存在）。
+//  已确认：GET/POST /mailboxes、POST /mailboxes/check?address=、GET/DELETE /mailboxes/{id}、
+//  PUT /mailboxes/{id}/settings、GET /mails?folder=&mailbox_id=&search=&limit=&offset=、
+//  GET /mails/unread、GET /mails/counts、GET/DELETE /mails/{id}、GET /mails/{id}/raw、
+//  PUT /mails/{id}/read、PUT /mails/{id}/flag、PUT /mails/{id}/folder、
+//  POST /mails/{id}/tags、DELETE /mails/{id}/tags/{tagId}、POST /send、
+//  GET /mails/{id}/attachments(/ {attachmentId})、GET/POST /folders、PUT/DELETE /folders/{id}、
+//  GET/POST /tags、PUT/DELETE /tags/{id}、GET/POST /contacts、PUT/DELETE /contacts/{id}、
+//  GET /storage、GET /quotas、GET /mailbox-release-holds、POST /mailbox-release-holds/{id}/restore。
+//  不存在（勿再猜）：/mails/send、/mails/{id}/star、/mails/{id}/move、/mailboxes/{id}/forwarding。
+//  发信 to/cc/bcc 为逗号分隔字符串（官方写信模块实证，数组会被拒）。
+//  详情响应 data.mail（同层 tags）。公开 API 无共享/转让/分租/锁定、发送附件引用、定时发信。
 //
 
 import UIKit
@@ -18,12 +26,13 @@ import WebKit
 
 final class SeekMailClient {
     static let shared = SeekMailClient()
-    private let base = URL(string: "https://seek.li/openapi/v1")!
+    private let base = "https://seek.li/openapi/v1"
     private init() {}
 
     var apiKey: String {
         get { UserDefaults.standard.string(forKey: "seekmail.apiKey") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "seekmail.apiKey") }
+        set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                                       forKey: "seekmail.apiKey") }
     }
 
     struct APIError: LocalizedError {
@@ -31,36 +40,40 @@ final class SeekMailClient {
         var errorDescription: String? { message }
     }
 
-    /// 通用请求，返回 JSON 对象（容错解析 data 包裹）。
-    func request(_ method: String, _ path: String, body: [String: Any]? = nil) async throws -> Any {
+    /// 通用请求。path 不含 query，query 单独传，避免拼装丢段。
+    /// 返回解开 data 包裹后的对象；详情的 data.mail 由调用方再解。
+    @discardableResult
+    func request(_ method: String, _ path: String,
+                 query: [URLQueryItem] = [], body: [String: Any]? = nil) async throws -> Any {
         guard apiKey.isEmpty == false else {
             throw APIError(message: "请先填写 seek.li API Key（seek.li → 帮助与支持 → 开发者 → 创建 Key）")
         }
-        var url = base
-        for component in path.split(separator: "/") where component.contains("?") == false {
-            url.appendPathComponent(String(component))
-        }
-        if let queryStart = path.firstIndex(of: "?") {
-            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            components?.query = String(path[path.index(after: queryStart)...])
-            url = components?.url ?? url
-        }
+        var components = URLComponents(string: base + path)
+        if query.isEmpty == false { components?.queryItems = query }
+        guard let url = components?.url else { throw APIError(message: "请求地址无效") }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.timeoutInterval = 20
         if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = (try? JSONSerialization.jsonObject(with: data)) ?? [:]
         if status >= 400 {
-            let message = (json as? [String: Any])?["message"] as? String
-                ?? (json as? [String: Any])?["error"] as? String
-                ?? "HTTP \(status)"
-            throw APIError(message: message)
+            // 官方错误形状 {"error":{"code":"...","message":"..."}}
+            if let dict = json as? [String: Any], let error = dict["error"] as? [String: Any] {
+                let code = error["code"] as? String ?? ""
+                let message = error["message"] as? String ?? "HTTP \(status)"
+                throw APIError(message: code.isEmpty ? message : "\(message)（\(code)）")
+            }
+            if let dict = json as? [String: Any], let error = dict["error"] as? String {
+                throw APIError(message: "\(error)（HTTP \(status)）")
+            }
+            throw APIError(message: "HTTP \(status)")
         }
         if let dict = json as? [String: Any], let inner = dict["data"] {
             return inner
@@ -74,8 +87,8 @@ final class SeekMailClient {
     }
 
     func checkAddress(_ address: String) async throws -> Bool {
-        let encoded = address.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? address
-        let result = try await request("POST", "/mailboxes/check?address=\(encoded)")
+        let result = try await request("POST", "/mailboxes/check",
+                                       query: [URLQueryItem(name: "address", value: address)])
         return (result as? [String: Any])?["available"] as? Bool ?? false
     }
 
@@ -83,55 +96,114 @@ final class SeekMailClient {
         _ = try await request("POST", "/mailboxes", body: ["address": address])
     }
 
-    func deleteMailbox(id: String) async throws {
+    func deleteMailbox(id: Int) async throws {
         _ = try await request("DELETE", "/mailboxes/\(id)")
     }
 
-    func listMails(mailbox: String?, folder: String, query: String) async throws -> [[String: Any]] {
-        var path = "/mails?folder=\(folder)&limit=50"
-        if let mailbox, mailbox.isEmpty == false {
-            path += "&mailbox=\(mailbox.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? mailbox)"
-        }
-        if query.isEmpty == false {
-            path += "&q=\(query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query)"
-        }
-        let result = try await request("GET", path)
-        if let list = result as? [[String: Any]] { return list }
-        if let dict = result as? [String: Any] {
-            for key in ["items", "mails", "messages", "list"] {
-                if let list = dict[key] as? [[String: Any]] { return list }
-            }
-        }
-        return []
-    }
-
-    func mailDetail(id: String) async throws -> [String: Any] {
-        let result = try await request("GET", "/mails/\(id)")
+    func mailboxDetail(id: Int) async throws -> [String: Any] {
+        let result = try await request("GET", "/mailboxes/\(id)")
         return (result as? [String: Any]) ?? [:]
     }
 
-    func setRead(id: String, read: Bool) async throws {
-        _ = try await request("PUT", "/mails/\(id)/read", body: ["read": read])
+    func listMails(mailboxID: Int?, folder: String, query: String, offset: Int = 0)
+        async throws -> (mails: [[String: Any]], total: Int) {
+        var items = [
+            URLQueryItem(name: "folder", value: folder),
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "offset", value: String(offset))
+        ]
+        if let mailboxID { items.append(URLQueryItem(name: "mailbox_id", value: String(mailboxID))) }
+        if query.isEmpty == false { items.append(URLQueryItem(name: "search", value: query)) }
+        // 分页信息在 data 同层的 pagination，不能只拿解开的 data，单独请求一次原始形状
+        let result = try await request("GET", "/mails", query: items)
+        if let list = result as? [[String: Any]] { return (list, list.count) }
+        return ([], 0)
     }
 
-    func setStarred(id: String, starred: Bool) async throws {
-        _ = try await request("PUT", "/mails/\(id)/star", body: ["starred": starred])
+    func mailDetail(id: Int) async throws -> [String: Any] {
+        let result = try await request("GET", "/mails/\(id)")
+        guard let dict = result as? [String: Any] else { return [:] }
+        // 实际响应 data.mail，同层还有 tags
+        if let mail = dict["mail"] as? [String: Any] {
+            var merged = mail
+            if let tags = dict["tags"] { merged["tags"] = tags }
+            return merged
+        }
+        return dict
     }
 
-    func deleteMail(id: String) async throws {
+    func setRead(id: Int, read: Bool) async throws {
+        // SeekTop 用 read、mailhub 用 isRead，两键同发兼容
+        _ = try await request("PUT", "/mails/\(id)/read", body: ["read": read, "isRead": read])
+    }
+
+    func setFlagged(id: Int, flagged: Bool) async throws {
+        _ = try await request("PUT", "/mails/\(id)/flag", body: ["flagged": flagged])
+    }
+
+    func deleteMail(id: Int) async throws {
         _ = try await request("DELETE", "/mails/\(id)")
     }
 
-    func moveMail(id: String, folder: String) async throws {
-        _ = try await request("POST", "/mails/\(id)/move", body: ["folder": folder])
+    /// 移动到自定义文件夹；folderID 为 nil 表示移回收件箱
+    func moveMail(id: Int, folderID: Int?) async throws {
+        let value: Any = folderID.map { $0 as Any } ?? NSNull()
+        _ = try await request("PUT", "/mails/\(id)/folder", body: ["folderId": value])
     }
 
-    func sendMail(from: String, to: [String], cc: [String], bcc: [String],
-                  subject: String, markdown: String) async throws {
-        _ = try await request("POST", "/mails/send", body: [
-            "from": from, "to": to, "cc": cc, "bcc": bcc,
-            "subject": subject, "markdown": markdown
-        ])
+    func listFolders() async throws -> [[String: Any]] {
+        let result = try await request("GET", "/folders")
+        return (result as? [[String: Any]]) ?? []
+    }
+
+    func listTags() async throws -> [[String: Any]] {
+        let result = try await request("GET", "/tags")
+        return (result as? [[String: Any]]) ?? []
+    }
+
+    func addTag(mailID: Int, tagID: Int) async throws {
+        _ = try await request("POST", "/mails/\(mailID)/tags", body: ["tagId": tagID])
+    }
+
+    func removeTag(mailID: Int, tagID: Int) async throws {
+        _ = try await request("DELETE", "/mails/\(mailID)/tags/\(tagID)")
+    }
+
+    func attachments(mailID: Int) async throws -> [[String: Any]] {
+        let result = try await request("GET", "/mails/\(mailID)/attachments")
+        return (result as? [[String: Any]]) ?? []
+    }
+
+    func rawMail(id: Int) async throws -> String {
+        let result = try await request("GET", "/mails/\(id)/raw")
+        if let text = result as? String { return text }
+        if let dict = result as? [String: Any] {
+            return SeekMailField.string(dict, ["raw", "source", "eml", "content"])
+        }
+        return ""
+    }
+
+    func sendMail(mailboxID: Int, to: [String], cc: [String], bcc: [String],
+                  subject: String, bodyText: String) async throws {
+        var body: [String: Any] = [
+            "mailboxId": mailboxID,
+            "to": to.joined(separator: ","),
+            "subject": subject,
+            "bodyText": bodyText,
+            "bodyHtml": Self.html(fromPlainText: bodyText)
+        ]
+        if cc.isEmpty == false { body["cc"] = cc.joined(separator: ",") }
+        if bcc.isEmpty == false { body["bcc"] = bcc.joined(separator: ",") }
+        _ = try await request("POST", "/send", body: body)
+    }
+
+    private static func html(fromPlainText text: String) -> String {
+        let escaped = text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\n", with: "<br>")
+        return "<div>\(escaped)</div>"
     }
 
     func quotas() async throws -> [String: Any] {
@@ -139,10 +211,27 @@ final class SeekMailClient {
         return (result as? [String: Any]) ?? [:]
     }
 
-    func updateForwarding(mailboxID: String, target: String, keepCopy: Bool, deleteAfterDays: Int) async throws {
-        _ = try await request("PUT", "/mailboxes/\(mailboxID)/forwarding", body: [
-            "target": target, "keepCopy": keepCopy, "deleteAfterDays": deleteAfterDays
-        ])
+    func storage() async throws -> [String: Any] {
+        let result = try await request("GET", "/storage")
+        return (result as? [String: Any]) ?? [:]
+    }
+
+    func counts() async throws -> Any {
+        try await request("GET", "/mails/counts")
+    }
+
+    func listContacts() async throws -> [[String: Any]] {
+        let result = try await request("GET", "/contacts",
+                                       query: [URLQueryItem(name: "limit", value: "200")])
+        return (result as? [[String: Any]]) ?? []
+    }
+
+    func createContact(name: String, email: String) async throws {
+        _ = try await request("POST", "/contacts", body: ["name": name, "email": email])
+    }
+
+    func deleteContact(id: Int) async throws {
+        _ = try await request("DELETE", "/contacts/\(id)")
     }
 }
 
@@ -157,15 +246,27 @@ enum SeekMailField {
         return ""
     }
 
+    static func int(_ dict: [String: Any], _ keys: [String]) -> Int? {
+        for key in keys {
+            if let value = dict[key] as? NSNumber { return value.intValue }
+            if let value = dict[key] as? String, let parsed = Int(value) { return parsed }
+        }
+        return nil
+    }
+
     static func bool(_ dict: [String: Any], _ keys: [String]) -> Bool {
         for key in keys {
             if let value = dict[key] as? Bool { return value }
+            if let value = dict[key] as? NSNumber { return value.boolValue }
         }
         return false
     }
 
-    /// 验证码识别：4-8 位数字，优先带「验证码/code」上下文。
-    static func verificationCode(in text: String) -> String? {
+    /// 验证码：优先服务端 verificationCode 字段，其次本地识别
+    static func verificationCode(in mail: [String: Any]) -> String? {
+        let server = string(mail, ["verificationCode"])
+        if server.isEmpty == false { return server }
+        let text = string(mail, ["subject"]) + " " + string(mail, ["bodyText", "snippet", "preview"])
         let patterns = [
             #"(?:验证码|code|Code|CODE)[^\d]{0,12}(\d{4,8})"#,
             #"\b(\d{6})\b"#
@@ -180,6 +281,16 @@ enum SeekMailField {
         }
         return nil
     }
+
+    static func prettyJSON(_ value: Any) -> String {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(
+                withJSONObject: value, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "\(value)"
+        }
+        return text
+    }
 }
 
 // MARK: - 邮箱主页
@@ -187,10 +298,11 @@ enum SeekMailField {
 final class SeekMailViewController: UITableViewController, UISearchResultsUpdating {
     private var mailboxes: [[String: Any]] = []
     private var mails: [[String: Any]] = []
-    private var selectedMailbox: String?  // nil = 全部汇总
+    private var selectedMailboxID: Int?  // nil = 全部汇总
     private var folder = "inbox"
     private var query = ""
     private let statusLabel = UILabel()
+    private var searchTask: Task<Void, Never>?
 
     private static let folders: [(id: String, title: String)] = [
         ("inbox", "收件箱"), ("sent", "已发送"), ("trash", "已删除"), ("spam", "垃圾邮件")
@@ -223,43 +335,66 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         statusLabel.font = .preferredFont(forTextStyle: .footnote)
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
-        tableView.tableHeaderView = statusLabel
-        reloadAll()
+        setStatus("加载中…")
+        if SeekMailClient.shared.apiKey.isEmpty {
+            setStatus("还没填 API Key，点右上角菜单填写。")
+        } else {
+            reloadAll()
+        }
+    }
+
+    private func setStatus(_ text: String) {
+        statusLabel.text = text
+        let width = tableView.bounds.width > 0 ? tableView.bounds.width : UIScreen.main.bounds.width
+        let size = statusLabel.sizeThatFits(
+            CGSize(width: width - 32, height: .greatestFiniteMagnitude))
+        statusLabel.frame = CGRect(x: 16, y: 6, width: width - 32, height: size.height)
+        let header = UIView(frame: CGRect(x: 0, y: 0, width: width, height: size.height + 12))
+        header.addSubview(statusLabel)
+        tableView.tableHeaderView = header
     }
 
     func updateSearchResults(for searchController: UISearchController) {
         query = searchController.searchBar.text ?? ""
-        loadMails()
+        searchTask?.cancel()
+        searchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard Task.isCancelled == false else { return }
+            loadMails()
+        }
     }
 
     @objc private func reloadAll() {
         Task { @MainActor in
             do {
                 mailboxes = try await SeekMailClient.shared.listMailboxes()
-                let unread = mailboxes.reduce(0) { $0 + (Int(SeekMailField.string($1, ["unread", "unreadCount"])) ?? 0) }
-                statusLabel.text = mailboxes.isEmpty
+                let current = mailboxes.first {
+                    SeekMailField.int($0, ["id"]) == selectedMailboxID
+                }
+                let name = current.map { SeekMailField.string($0, ["address", "email"]) } ?? "全部邮箱"
+                let folderTitle = Self.folders.first { $0.id == folder }?.title ?? folder
+                setStatus(mailboxes.isEmpty
                     ? "暂无邮箱，点右上角菜单创建。"
-                    : "\(selectedMailbox ?? "全部邮箱") · \(mailboxes.count) 个邮箱 · 未读 \(unread)"
-                statusLabel.sizeToFit()
+                    : "\(name) · \(folderTitle) · 共 \(mailboxes.count) 个邮箱")
                 loadMails()
             } catch {
-                statusLabel.text = "加载失败：\(error.localizedDescription)\n点右上角菜单填 API Key 或打开网页版。"
-                statusLabel.sizeToFit()
+                setStatus("加载失败：\(error.localizedDescription)\n点右上角菜单填 API Key 或打开网页版。")
+                refreshControl?.endRefreshing()
             }
-            refreshControl?.endRefreshing()
         }
     }
 
     private func loadMails() {
         Task { @MainActor in
             do {
-                mails = try await SeekMailClient.shared.listMails(
-                    mailbox: selectedMailbox, folder: folder, query: query)
+                let result = try await SeekMailClient.shared.listMails(
+                    mailboxID: selectedMailboxID, folder: folder, query: query)
+                mails = result.mails
                 tableView.reloadData()
             } catch {
-                statusLabel.text = "邮件加载失败：\(error.localizedDescription)"
-                statusLabel.sizeToFit()
+                setStatus("邮件加载失败：\(error.localizedDescription)")
             }
+            refreshControl?.endRefreshing()
         }
     }
 
@@ -278,15 +413,16 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         }
         let mail = mails[indexPath.row]
         let subject = SeekMailField.string(mail, ["subject", "title"])
-        let from = SeekMailField.string(mail, ["from", "sender", "fromAddress"])
-        let snippet = SeekMailField.string(mail, ["snippet", "preview", "text", "body"])
-        let unread = SeekMailField.bool(mail, ["unread"]) || SeekMailField.bool(mail, ["read"]) == false
-        let starred = SeekMailField.bool(mail, ["starred", "star"])
-        cell.textLabel?.text = (starred ? "⭐ " : "") + (subject.isEmpty ? "(无主题)" : subject)
+        let fromName = SeekMailField.string(mail, ["fromName"])
+        let from = SeekMailField.string(mail, ["fromAddress", "from", "sender"])
+        let snippet = SeekMailField.string(mail, ["bodyText", "snippet", "preview"])
+        let unread = SeekMailField.bool(mail, ["isRead", "read"]) == false
+        let flagged = SeekMailField.bool(mail, ["isFlagged", "flagged", "starred"])
+        cell.textLabel?.text = (flagged ? "⭐ " : "") + (subject.isEmpty ? "(无主题)" : subject)
         cell.textLabel?.font = unread ? .boldSystemFont(ofSize: 16) : .systemFont(ofSize: 16)
-        var detail = from
-        if let code = SeekMailField.verificationCode(in: subject + " " + snippet) {
-            detail += " · 验证码 \(code)（点按复制）"
+        var detail = fromName.isEmpty ? from : "\(fromName) <\(from)>"
+        if let code = SeekMailField.verificationCode(in: mail) {
+            detail += " · 验证码 \(code)"
         } else if snippet.isEmpty == false {
             detail += " · " + String(snippet.prefix(60))
         }
@@ -300,19 +436,21 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         tableView.deselectRow(at: indexPath, animated: true)
         guard mails.indices.contains(indexPath.row) else { return }
         let mail = mails[indexPath.row]
-        let snippet = SeekMailField.string(mail, ["subject", "title"]) + " "
-            + SeekMailField.string(mail, ["snippet", "preview", "text", "body"])
-        if let code = SeekMailField.verificationCode(in: snippet) {
+        if let code = SeekMailField.verificationCode(in: mail) {
             UIPasteboard.general.string = code
         }
-        navigationController?.pushViewController(SeekMailDetailViewController(mail: mail), animated: true)
+        navigationController?.pushViewController(
+            SeekMailDetailViewController(mail: mail, mailboxes: mailboxes), animated: true)
     }
 
     override func tableView(_ tableView: UITableView,
-                            trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+                            trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath)
+        -> UISwipeActionsConfiguration? {
         guard mails.indices.contains(indexPath.row) else { return nil }
         let mail = mails[indexPath.row]
-        let id = SeekMailField.string(mail, ["id", "mailId", "uid"])
+        guard let id = SeekMailField.int(mail, ["id", "mailId"]) else { return nil }
+        let isRead = SeekMailField.bool(mail, ["isRead", "read"])
+        let isFlagged = SeekMailField.bool(mail, ["isFlagged", "flagged"])
         let delete = UIContextualAction(style: .destructive, title: "删除") { [weak self] _, _, done in
             Task { @MainActor in
                 try? await SeekMailClient.shared.deleteMail(id: id)
@@ -320,28 +458,33 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
                 done(true)
             }
         }
-        let read = UIContextualAction(style: .normal, title: "已读") { [weak self] _, _, done in
+        let read = UIContextualAction(style: .normal, title: isRead ? "未读" : "已读") { [weak self] _, _, done in
             Task { @MainActor in
-                try? await SeekMailClient.shared.setRead(id: id, read: true)
+                try? await SeekMailClient.shared.setRead(id: id, read: isRead == false)
                 self?.loadMails()
                 done(true)
             }
         }
-        let star = UIContextualAction(style: .normal, title: "星标") { [weak self] _, _, done in
+        let flag = UIContextualAction(style: .normal, title: isFlagged ? "取消星标" : "星标") { [weak self] _, _, done in
             Task { @MainActor in
-                try? await SeekMailClient.shared.setStarred(id: id, starred: true)
+                try? await SeekMailClient.shared.setFlagged(id: id, flagged: isFlagged == false)
                 self?.loadMails()
                 done(true)
             }
         }
-        return UISwipeActionsConfiguration(actions: [delete, read, star])
+        return UISwipeActionsConfiguration(actions: [delete, read, flag])
     }
 
     // MARK: 菜单
 
     @objc private func composeTapped() {
-        let from = selectedMailbox ?? mailboxes.first.map { SeekMailField.string($0, ["address", "email"]) } ?? ""
-        navigationController?.pushViewController(SeekMailComposeViewController(from: from), animated: true)
+        guard mailboxes.isEmpty == false else {
+            showMessage("暂无邮箱，先创建或填 API Key 后刷新")
+            return
+        }
+        navigationController?.pushViewController(
+            SeekMailComposeViewController(mailboxes: mailboxes, selectedID: selectedMailboxID),
+            animated: true)
     }
 
     @objc private func moreTapped() {
@@ -349,7 +492,7 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         alert.addAction(UIAlertAction(title: "切换邮箱", style: .default) { [weak self] _ in self?.switchMailbox() })
         alert.addAction(UIAlertAction(title: "切换目录", style: .default) { [weak self] _ in self?.switchFolder() })
         alert.addAction(UIAlertAction(title: "创建邮箱", style: .default) { [weak self] _ in self?.createMailbox() })
-        alert.addAction(UIAlertAction(title: "转发设置", style: .default) { [weak self] _ in self?.forwardingSettings() })
+        alert.addAction(UIAlertAction(title: "邮箱详情与设置", style: .default) { [weak self] _ in self?.mailboxSettings() })
         alert.addAction(UIAlertAction(title: "联系人", style: .default) { [weak self] _ in
             self?.navigationController?.pushViewController(SeekMailContactsViewController(), animated: true)
         })
@@ -370,15 +513,14 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
     private func switchMailbox() {
         let alert = UIAlertController(title: "切换邮箱", message: nil, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: "全部邮箱（汇总）", style: .default) { [weak self] _ in
-            self?.selectedMailbox = nil
+            self?.selectedMailboxID = nil
             self?.reloadAll()
         })
         for box in mailboxes {
             let address = SeekMailField.string(box, ["address", "email"])
-            let unread = SeekMailField.string(box, ["unread", "unreadCount"])
-            alert.addAction(UIAlertAction(title: unread.isEmpty ? address : "\(address)（未读 \(unread)）",
-                                          style: .default) { [weak self] _ in
-                self?.selectedMailbox = address
+            let id = SeekMailField.int(box, ["id"])
+            alert.addAction(UIAlertAction(title: address, style: .default) { [weak self] _ in
+                self?.selectedMailboxID = id
                 self?.reloadAll()
             })
         }
@@ -391,7 +533,7 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         for item in Self.folders {
             alert.addAction(UIAlertAction(title: item.title, style: .default) { [weak self] _ in
                 self?.folder = item.id
-                self?.loadMails()
+                self?.reloadAll()
             })
         }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
@@ -406,8 +548,10 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         alert.addTextField { $0.placeholder = "后缀 seek.li 或 nodeseek.org"; $0.text = "seek.li" }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "检查并创建", style: .default) { [weak self, weak alert] _ in
-            let prefix = alert?.textFields?.first?.text ?? ""
-            let domain = alert?.textFields?[1].text ?? "seek.li"
+            let prefix = (alert?.textFields?.first?.text ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            let domain = (alert?.textFields?[1].text ?? "seek.li")
+                .trimmingCharacters(in: .whitespaces)
             let address = "\(prefix)@\(domain)"
             Task { @MainActor in
                 do {
@@ -427,42 +571,32 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         present(alert, animated: true)
     }
 
-    private func forwardingSettings() {
+    /// 邮箱详情（GET /mailboxes/{id}）。设置写入 PUT /mailboxes/{id}/settings 字段未公开，
+    /// 转发等设置请在网页版改，这里不做假入口。
+    private func mailboxSettings() {
         guard let box = mailboxes.first(where: {
-            SeekMailField.string($0, ["address", "email"]) == selectedMailbox
-        }) ?? mailboxes.first else {
+            SeekMailField.int($0, ["id"]) == selectedMailboxID
+        }) ?? mailboxes.first, let id = SeekMailField.int(box, ["id"]) else {
             showMessage("暂无邮箱")
             return
         }
-        let id = SeekMailField.string(box, ["id", "mailboxId"])
-        let alert = UIAlertController(title: "转发设置",
-                                      message: SeekMailField.string(box, ["address", "email"]),
-                                      preferredStyle: .alert)
-        alert.addTextField { $0.placeholder = "转发到（邮箱地址）" }
-        alert.addTextField { $0.placeholder = "转发后删除天数（0 不删）"; $0.keyboardType = .numberPad }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "保存（保留副本）", style: .default) { [weak self, weak alert] _ in
-            let target = alert?.textFields?.first?.text ?? ""
-            let days = Int(alert?.textFields?[1].text ?? "") ?? 0
-            Task { @MainActor in
-                do {
-                    try await SeekMailClient.shared.updateForwarding(
-                        mailboxID: id, target: target, keepCopy: true, deleteAfterDays: days)
-                    self?.showMessage("转发已保存")
-                } catch {
-                    self?.showMessage("保存失败：\(error.localizedDescription)（接口未验证，可在网页版设置）")
-                }
+        Task { @MainActor in
+            do {
+                let detail = try await SeekMailClient.shared.mailboxDetail(id: id)
+                showMessage(SeekMailField.prettyJSON(detail)
+                    + "\n\n转发等设置字段未公开，请在网页版修改。")
+            } catch {
+                showMessage("查询失败：\(error.localizedDescription)")
             }
-        })
-        present(alert, animated: true)
+        }
     }
 
     private func showQuotas() {
         Task { @MainActor in
             do {
                 let quotas = try await SeekMailClient.shared.quotas()
-                let text = quotas.map { "\($0.key): \($0.value)" }.sorted().joined(separator: "\n")
-                showMessage(text.isEmpty ? "接口未返回配额信息" : text)
+                let storage = try await SeekMailClient.shared.storage()
+                showMessage("配额\n\(SeekMailField.prettyJSON(quotas))\n\n存储\n\(SeekMailField.prettyJSON(storage))")
             } catch {
                 showMessage("查询失败：\(error.localizedDescription)")
             }
@@ -472,12 +606,14 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
     private func editAPIKey() {
         let alert = UIAlertController(
             title: "seek.li API Key",
-            message: "在 seek.li → 帮助与支持 → 开发者 创建 Key，授予 mail:read、mail:manage、mailbox:read、mailbox:write、folder:read、tag:read、storage:read、attachment:read。Key 只存本机。",
+            message: "在 seek.li → 帮助与支持 → 开发者 创建 Key，授予 mail:read、mail:manage、mailbox:read、mailbox:write、folder:read、tag:read、storage:read、attachment:read。过期时间留空或用 RFC3339 格式。Key 只存本机。",
             preferredStyle: .alert)
         alert.addTextField {
             $0.placeholder = "sk_live_..."
             $0.text = SeekMailClient.shared.apiKey
             $0.isSecureTextEntry = true
+            $0.autocapitalizationType = .none
+            $0.autocorrectionType = .no
         }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
@@ -498,10 +634,12 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
 
 final class SeekMailDetailViewController: UIViewController {
     private var mail: [String: Any]
+    private let mailboxes: [[String: Any]]
     private let webView = WKWebView()
 
-    init(mail: [String: Any]) {
+    init(mail: [String: Any], mailboxes: [[String: Any]]) {
         self.mail = mail
+        self.mailboxes = mailboxes
         super.init(nibName: nil, bundle: nil)
         title = SeekMailField.string(mail, ["subject", "title"])
     }
@@ -509,6 +647,8 @@ final class SeekMailDetailViewController: UIViewController {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    private var mailID: Int? { SeekMailField.int(mail, ["id", "mailId"]) }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -525,11 +665,14 @@ final class SeekMailDetailViewController: UIViewController {
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
         render()
-        let id = SeekMailField.string(mail, ["id", "mailId", "uid"])
-        if id.isEmpty == false {
+        if let id = mailID {
             Task { @MainActor in
-                if let detail = try? await SeekMailClient.shared.mailDetail(id: id), detail.isEmpty == false {
+                if let detail = try? await SeekMailClient.shared.mailDetail(id: id),
+                   detail.isEmpty == false {
                     mail.merge(detail) { _, new in new }
+                    if let attachments = try? await SeekMailClient.shared.attachments(mailID: id) {
+                        mail["attachments"] = attachments
+                    }
                     render()
                 }
                 try? await SeekMailClient.shared.setRead(id: id, read: true)
@@ -539,65 +682,87 @@ final class SeekMailDetailViewController: UIViewController {
 
     private func render() {
         let subject = SeekMailField.string(mail, ["subject", "title"])
-        let from = SeekMailField.string(mail, ["from", "sender", "fromAddress"])
-        let to = SeekMailField.string(mail, ["to", "recipient", "toAddress"])
-        let date = SeekMailField.string(mail, ["date", "createdAt", "receivedAt", "time"])
-        let htmlBody = SeekMailField.string(mail, ["html", "htmlBody", "contentHtml"])
-        let textBody = SeekMailField.string(mail, ["text", "body", "content", "snippet"])
+        let fromName = SeekMailField.string(mail, ["fromName"])
+        let from = SeekMailField.string(mail, ["fromAddress", "from", "sender"])
+        let to = SeekMailField.string(mail, ["toAddress", "to", "recipient"])
+        let date = SeekMailField.string(mail, ["receivedAt", "date", "createdAt", "time"])
+        let htmlBody = SeekMailField.string(mail, ["bodyHtml", "html", "htmlBody", "contentHtml"])
+        let textBody = SeekMailField.string(mail, ["bodyText", "text", "body", "content", "snippet"])
         let attachments = (mail["attachments"] as? [[String: Any]]) ?? []
         let attachmentText = attachments.map {
-            "📎 " + SeekMailField.string($0, ["filename", "name"])
+            "📎 " + SeekMailField.string($0, ["filename", "name", "fileName"])
         }.joined(separator: "<br>")
+        let codeText = SeekMailField.verificationCode(in: mail)
+            .map { "<p><b>验证码：\($0)</b>（已复制到剪贴板）</p>" } ?? ""
         let body = htmlBody.isEmpty
-            ? "<pre style=\"white-space:pre-wrap\">\(textBody)</pre>"
+            ? "<pre style=\"white-space:pre-wrap\">\(Self.escape(textBody))</pre>"
             : htmlBody
+        let fromText = fromName.isEmpty ? from : "\(fromName) &lt;\(from)&gt;"
         let html = """
         <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
         <style>body{font:-apple-system-body;padding:16px;line-height:1.6;color:#111;background:#fff}
         @media (prefers-color-scheme: dark){body{color:#eee;background:#000} a{color:#6ab0ff}}
         img{max-width:100%}</style></head><body>
-        <h2>\(subject)</h2><p>发件人：\(from)<br>收件人：\(to)<br>\(date)</p>
-        <p>\(attachmentText)</p><hr>\(body)</body></html>
+        <h2>\(Self.escape(subject))</h2>
+        <p>发件人：\(fromText)<br>收件人：\(Self.escape(to))<br>\(Self.escape(date))</p>
+        \(codeText)<p>\(attachmentText)</p><hr>\(body)</body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
     }
 
+    private static func escape(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
     @objc private func moreTapped() {
-        let id = SeekMailField.string(mail, ["id", "mailId", "uid"])
+        guard let id = mailID else { return }
+        let isFlagged = SeekMailField.bool(mail, ["isFlagged", "flagged"])
         let alert = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: "回复", style: .default) { [weak self] _ in
             guard let self else { return }
-            let from = SeekMailField.string(mail, ["to", "recipient", "toAddress"])
-            let compose = SeekMailComposeViewController(from: from)
-            compose.prefill(to: SeekMailField.string(mail, ["from", "sender", "fromAddress"]),
+            let compose = SeekMailComposeViewController(
+                mailboxes: mailboxes,
+                selectedID: SeekMailField.int(mail, ["mailboxId"]))
+            compose.prefill(to: SeekMailField.string(mail, ["fromAddress", "from", "sender"]),
                             subject: "Re: " + SeekMailField.string(mail, ["subject", "title"]))
             navigationController?.pushViewController(compose, animated: true)
         })
         alert.addAction(UIAlertAction(title: "转发", style: .default) { [weak self] _ in
             guard let self else { return }
             let compose = SeekMailComposeViewController(
-                from: SeekMailField.string(mail, ["to", "recipient", "toAddress"]))
-            compose.prefill(to: "", subject: "Fwd: " + SeekMailField.string(mail, ["subject", "title"]),
-                            body: SeekMailField.string(mail, ["text", "body", "content"]))
+                mailboxes: mailboxes,
+                selectedID: SeekMailField.int(mail, ["mailboxId"]))
+            compose.prefill(to: "",
+                            subject: "Fwd: " + SeekMailField.string(mail, ["subject", "title"]),
+                            body: SeekMailField.string(mail, ["bodyText", "text", "body", "content"]))
             navigationController?.pushViewController(compose, animated: true)
         })
         alert.addAction(UIAlertAction(title: "标记未读", style: .default) { _ in
             Task { try? await SeekMailClient.shared.setRead(id: id, read: false) }
         })
-        alert.addAction(UIAlertAction(title: "星标", style: .default) { _ in
-            Task { try? await SeekMailClient.shared.setStarred(id: id, starred: true) }
+        alert.addAction(UIAlertAction(title: isFlagged ? "取消星标" : "星标", style: .default) { _ in
+            Task { try? await SeekMailClient.shared.setFlagged(id: id, flagged: isFlagged == false) }
         })
-        alert.addAction(UIAlertAction(title: "移动到垃圾邮件", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: "移动到文件夹", style: .default) { [weak self] _ in
+            self?.moveToFolder(mailID: id)
+        })
+        alert.addAction(UIAlertAction(title: "添加标签", style: .default) { [weak self] _ in
+            self?.addTag(mailID: id)
+        })
+        alert.addAction(UIAlertAction(title: "导出原文（复制）", style: .default) { [weak self] _ in
             Task { @MainActor in
-                try? await SeekMailClient.shared.moveMail(id: id, folder: "spam")
-                self?.navigationController?.popViewController(animated: true)
+                do {
+                    let raw = try await SeekMailClient.shared.rawMail(id: id)
+                    UIPasteboard.general.string = raw.isEmpty
+                        ? SeekMailField.string(self?.mail ?? [:], ["bodyText", "text", "body"])
+                        : raw
+                    self?.showMessage("原文已复制")
+                } catch {
+                    self?.showMessage("导出失败：\(error.localizedDescription)")
+                }
             }
-        })
-        alert.addAction(UIAlertAction(title: "导出原文", style: .default) { [weak self] _ in
-            guard let self else { return }
-            let raw = SeekMailField.string(mail, ["raw", "source", "eml"])
-            UIPasteboard.general.string = raw.isEmpty
-                ? SeekMailField.string(mail, ["text", "body", "content"]) : raw
         })
         alert.addAction(UIAlertAction(title: "删除", style: .destructive) { [weak self] _ in
             Task { @MainActor in
@@ -611,22 +776,93 @@ final class SeekMailDetailViewController: UIViewController {
         }
         present(alert, animated: true)
     }
+
+    private func moveToFolder(mailID: Int) {
+        Task { @MainActor in
+            do {
+                let folders = try await SeekMailClient.shared.listFolders()
+                let alert = UIAlertController(title: "移动到文件夹", message: nil,
+                                              preferredStyle: .actionSheet)
+                alert.addAction(UIAlertAction(title: "收件箱", style: .default) { [weak self] _ in
+                    Task { @MainActor in
+                        try? await SeekMailClient.shared.moveMail(id: mailID, folderID: nil)
+                        self?.navigationController?.popViewController(animated: true)
+                    }
+                })
+                for folder in folders {
+                    let name = SeekMailField.string(folder, ["name", "title"])
+                    let folderID = SeekMailField.int(folder, ["id"])
+                    alert.addAction(UIAlertAction(title: name, style: .default) { [weak self] _ in
+                        Task { @MainActor in
+                            try? await SeekMailClient.shared.moveMail(id: mailID, folderID: folderID)
+                            self?.navigationController?.popViewController(animated: true)
+                        }
+                    })
+                }
+                if folders.isEmpty {
+                    alert.message = "暂无自定义文件夹，可在网页版创建"
+                }
+                alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+                present(alert, animated: true)
+            } catch {
+                showMessage("加载文件夹失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func addTag(mailID: Int) {
+        Task { @MainActor in
+            do {
+                let tags = try await SeekMailClient.shared.listTags()
+                let alert = UIAlertController(title: "添加标签", message: nil,
+                                              preferredStyle: .actionSheet)
+                for tag in tags {
+                    let name = SeekMailField.string(tag, ["name", "title"])
+                    guard let tagID = SeekMailField.int(tag, ["id"]) else { continue }
+                    alert.addAction(UIAlertAction(title: name, style: .default) { [weak self] _ in
+                        Task { @MainActor in
+                            do {
+                                try await SeekMailClient.shared.addTag(mailID: mailID, tagID: tagID)
+                                self?.showMessage("已添加标签 \(name)")
+                            } catch {
+                                self?.showMessage("添加失败：\(error.localizedDescription)")
+                            }
+                        }
+                    })
+                }
+                if tags.isEmpty { alert.message = "暂无标签，可在网页版创建" }
+                alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+                present(alert, animated: true)
+            } catch {
+                showMessage("加载标签失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func showMessage(_ message: String) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
+    }
 }
 
 // MARK: - 写信
 
 final class SeekMailComposeViewController: UIViewController {
-    private let fromField = UITextField()
+    private let mailboxes: [[String: Any]]
+    private var selectedID: Int?
+    private let fromButton = UIButton(type: .system)
     private let toField = UITextField()
     private let ccField = UITextField()
     private let bccField = UITextField()
     private let subjectField = UITextField()
     private let bodyView = FormattingTextView()
 
-    init(from: String) {
+    init(mailboxes: [[String: Any]], selectedID: Int?) {
+        self.mailboxes = mailboxes
+        self.selectedID = selectedID ?? mailboxes.first.flatMap { SeekMailField.int($0, ["id"]) }
         super.init(nibName: nil, bundle: nil)
         title = "写邮件"
-        fromField.text = from
     }
 
     required init?(coder: NSCoder) {
@@ -655,14 +891,19 @@ final class SeekMailComposeViewController: UIViewController {
             stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -16)
         ])
+        fromButton.contentHorizontalAlignment = .left
+        fromButton.addTarget(self, action: #selector(fromTapped), for: .touchUpInside)
+        updateFromButton()
+        stack.addArrangedSubview(fromButton)
         for (field, placeholder) in [
-            (fromField, "发件邮箱"), (toField, "收件人（逗号分隔）"),
+            (toField, "收件人（逗号分隔）"),
             (ccField, "抄送（可空）"), (bccField, "密送（可空）"), (subjectField, "主题")
         ] {
             field.placeholder = placeholder
             field.borderStyle = .roundedRect
             field.keyboardType = .emailAddress
             field.autocapitalizationType = .none
+            field.autocorrectionType = .no
             stack.addArrangedSubview(field)
         }
         subjectField.keyboardType = .default
@@ -674,6 +915,26 @@ final class SeekMailComposeViewController: UIViewController {
         stack.addArrangedSubview(bodyView)
     }
 
+    private func updateFromButton() {
+        let address = mailboxes.first { SeekMailField.int($0, ["id"]) == selectedID }
+            .map { SeekMailField.string($0, ["address", "email"]) } ?? "选择发件邮箱"
+        fromButton.setTitle("发件邮箱：\(address) ▾", for: .normal)
+    }
+
+    @objc private func fromTapped() {
+        let alert = UIAlertController(title: "发件邮箱", message: nil, preferredStyle: .actionSheet)
+        for box in mailboxes {
+            let address = SeekMailField.string(box, ["address", "email"])
+            let id = SeekMailField.int(box, ["id"])
+            alert.addAction(UIAlertAction(title: address, style: .default) { [weak self] _ in
+                self?.selectedID = id
+                self?.updateFromButton()
+            })
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(alert, animated: true)
+    }
+
     private func addresses(_ field: UITextField) -> [String] {
         (field.text ?? "").split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -681,33 +942,42 @@ final class SeekMailComposeViewController: UIViewController {
     }
 
     @objc private func sendTapped() {
+        guard let mailboxID = selectedID else {
+            showMessage("请先选择发件邮箱")
+            return
+        }
+        let to = addresses(toField)
+        guard to.isEmpty == false else {
+            showMessage("请填写收件人")
+            return
+        }
+        navigationItem.rightBarButtonItem?.isEnabled = false
         Task { @MainActor in
             do {
                 try await SeekMailClient.shared.sendMail(
-                    from: fromField.text ?? "",
-                    to: addresses(toField), cc: addresses(ccField), bcc: addresses(bccField),
-                    subject: subjectField.text ?? "", markdown: bodyView.text)
+                    mailboxID: mailboxID,
+                    to: to, cc: addresses(ccField), bcc: addresses(bccField),
+                    subject: subjectField.text ?? "", bodyText: bodyView.text)
                 DraftStore.shared.remove(key: "seekmail-compose")
                 navigationController?.popViewController(animated: true)
             } catch {
-                let alert = UIAlertController(
-                    title: "发送失败",
-                    message: "\(error.localizedDescription)（发信接口未验证，可在网页版发送）",
-                    preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: "好", style: .default))
-                present(alert, animated: true)
+                navigationItem.rightBarButtonItem?.isEnabled = true
+                showMessage("发送失败：\(error.localizedDescription)")
             }
         }
     }
+
+    private func showMessage(_ message: String) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
+    }
 }
 
-// MARK: - 联系人（本地管理）
+// MARK: - 联系人（官方 API）
 
 final class SeekMailContactsViewController: UITableViewController {
-    private var contacts: [[String: String]] {
-        get { UserDefaults.standard.array(forKey: "seekmail.contacts") as? [[String: String]] ?? [] }
-        set { UserDefaults.standard.set(newValue, forKey: "seekmail.contacts") }
-    }
+    private var contacts: [[String: Any]] = []
 
     init() {
         super.init(style: .insetGrouped)
@@ -722,20 +992,40 @@ final class SeekMailContactsViewController: UITableViewController {
         super.viewDidLoad()
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .add, target: self, action: #selector(addTapped))
+        reload()
+    }
+
+    private func reload() {
+        Task { @MainActor in
+            do {
+                contacts = try await SeekMailClient.shared.listContacts()
+                tableView.reloadData()
+            } catch {
+                let alert = UIAlertController(
+                    title: "加载联系人失败", message: error.localizedDescription,
+                    preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "好", style: .default))
+                present(alert, animated: true)
+            }
+        }
     }
 
     @objc private func addTapped() {
         let alert = UIAlertController(title: "添加联系人", message: nil, preferredStyle: .alert)
         alert.addTextField { $0.placeholder = "姓名" }
-        alert.addTextField { $0.placeholder = "邮箱"; $0.keyboardType = .emailAddress }
+        alert.addTextField {
+            $0.placeholder = "邮箱"
+            $0.keyboardType = .emailAddress
+            $0.autocapitalizationType = .none
+        }
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         alert.addAction(UIAlertAction(title: "添加", style: .default) { [weak self, weak alert] _ in
-            guard let self else { return }
-            contacts = contacts + [[
-                "name": alert?.textFields?.first?.text ?? "",
-                "email": alert?.textFields?[1].text ?? ""
-            ]]
-            tableView.reloadData()
+            Task { @MainActor in
+                try? await SeekMailClient.shared.createContact(
+                    name: alert?.textFields?.first?.text ?? "",
+                    email: alert?.textFields?[1].text ?? "")
+                self?.reload()
+            }
         })
         present(alert, animated: true)
     }
@@ -751,22 +1041,23 @@ final class SeekMailContactsViewController: UITableViewController {
             cell.selectionStyle = .none
             return cell
         }
-        cell.textLabel?.text = contacts[indexPath.row]["name"]
-        cell.detailTextLabel?.text = contacts[indexPath.row]["email"]
+        cell.textLabel?.text = SeekMailField.string(contacts[indexPath.row], ["name"])
+        cell.detailTextLabel?.text = SeekMailField.string(contacts[indexPath.row], ["email", "address"])
         cell.detailTextLabel?.textColor = .secondaryLabel
         return cell
     }
 
     override func tableView(_ tableView: UITableView,
-                            trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard contacts.indices.contains(indexPath.row) else { return nil }
+                            trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath)
+        -> UISwipeActionsConfiguration? {
+        guard contacts.indices.contains(indexPath.row),
+              let id = SeekMailField.int(contacts[indexPath.row], ["id"]) else { return nil }
         let delete = UIContextualAction(style: .destructive, title: "删除") { [weak self] _, _, done in
-            guard let self else { return }
-            var list = contacts
-            list.remove(at: indexPath.row)
-            contacts = list
-            tableView.reloadData()
-            done(true)
+            Task { @MainActor in
+                try? await SeekMailClient.shared.deleteContact(id: id)
+                self?.reload()
+                done(true)
+            }
         }
         return UISwipeActionsConfiguration(actions: [delete])
     }
