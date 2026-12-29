@@ -48,12 +48,14 @@ final class UpdateChecker {
             return
         }
 
-        // 拉 Release 列表逐个匹配，不能用 /releases/latest：
-        // 仓库里还有旧版本线的 Release，latest 会拿到别人的。
-        let url = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=30")!
+        // 不走 api.github.com：未认证接口每 IP 60 次/小时，
+        // 用户走代理共享出口很容易被别人打满报 403 限流。
+        // 改抓 releases.atom（网页域名，无此限流），逐条匹配同版本线 tag；
+        // 也不能用 /releases/latest：仓库里还有旧版本线的 Release。
+        let url = URL(string: "https://github.com/\(repo)/releases.atom")!
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                              timeoutInterval: 15)
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("application/atom+xml", forHTTPHeaderField: "Accept")
         req.setValue("NodeSeek/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
@@ -74,34 +76,31 @@ final class UpdateChecker {
                 return
             }
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                fail(http.statusCode == 403
-                     ? "GitHub 接口限流（403），稍后再试。"
-                     : "GitHub 接口返回 \(http.statusCode)，稍后再试。")
+                fail("GitHub 返回 \(http.statusCode)，稍后再试。")
                 return
             }
-            guard let data,
-                  let releases = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-            else {
+            guard let data else {
+                fail("GitHub 返回的数据解析失败。")
+                return
+            }
+            let entries = ReleaseAtomParser.parse(data)
+            guard !entries.isEmpty else {
                 fail("GitHub 返回的数据解析失败。")
                 return
             }
 
-            // 只认同版本线：资产名 Zeu1s-<当前版本>-trollstore-build<N>.ipa，
-            // 或 tag 含当前版本且带 build<N>。取 build 号最大的一个。
+            // 只认同版本线 tag：v<当前版本>-build<N>，取 build 号最大的一个。
+            // atom 里没有资产列表，下载地址按发版命名规范拼：
+            // Zeu1s-<版本>-trollstore-build<N>.ipa
             var best: (build: Int, download: String, notes: String?)?
-            for release in releases {
-                if (release["draft"] as? Bool) == true { continue }
-                let tag = release["tag_name"] as? String ?? ""
-                let assets = release["assets"] as? [[String: Any]] ?? []
-                for asset in assets {
-                    guard let name = asset["name"] as? String,
-                          let download = asset["browser_download_url"] as? String,
-                          let build = self.matchedBuild(assetName: name, tag: tag,
-                                                         currentVersion: currentVersion)
-                    else { continue }
-                    if best == nil || build > best!.build {
-                        best = (build, download, release["body"] as? String)
-                    }
+            for entry in entries {
+                guard let build = self.matchedBuild(tag: entry.tag,
+                                                     currentVersion: currentVersion)
+                else { continue }
+                if best == nil || build > best!.build {
+                    let download = "https://github.com/\(self.repo)/releases/download/"
+                        + "\(entry.tag)/Zeu1s-\(currentVersion)-trollstore-build\(build).ipa"
+                    best = (build, download, entry.notes)
                 }
             }
 
@@ -156,21 +155,13 @@ final class UpdateChecker {
         }
     }
 
-    /// 资产/tag 与当前版本线匹配时返回 build 号，否则 nil。
-    private func matchedBuild(assetName: String, tag: String, currentVersion: String) -> Int? {
-        // 资产名规范：Zeu1s-<版本>-trollstore-build<N>.ipa
-        let prefix = "Zeu1s-\(currentVersion)-trollstore-build"
-        if assetName.hasPrefix(prefix), assetName.hasSuffix(".ipa") {
-            let digits = assetName.dropFirst(prefix.count).dropLast(4)
-            if let build = Int(digits) { return build }
-        }
-        // 兜底：tag 含当前版本（如 v1.1.8-build180）且资产是 .ipa
-        if tag.contains(currentVersion), assetName.hasSuffix(".ipa"),
-           let range = tag.range(of: "build") {
-            let digits = tag[range.upperBound...].prefix(while: { $0.isNumber })
-            if let build = Int(digits) { return build }
-        }
-        return nil
+    /// tag 与当前版本线匹配（v<版本>-build<N>）时返回 build 号，否则 nil。
+    private func matchedBuild(tag: String, currentVersion: String) -> Int? {
+        let prefix = "v\(currentVersion)-build"
+        guard tag.hasPrefix(prefix) else { return nil }
+        let digits = tag.dropFirst(prefix.count)
+        guard !digits.isEmpty, digits.allSatisfy({ $0.isNumber }) else { return nil }
+        return Int(digits)
     }
 
     private func presentUpToDate(version: String, build: Int) {
@@ -240,5 +231,82 @@ final class UpdateChecker {
                 return current
             }
         }
+    }
+}
+
+/// 解析 GitHub releases.atom：每条 entry 取 tag 与发布说明（纯文本）。
+/// entry 的 id 形如 tag:github.com,2008:Repository/<id>/v1.1.8-build181，
+/// link href 形如 https://github.com/<repo>/releases/tag/v1.1.8-build181。
+private final class ReleaseAtomParser: NSObject, XMLParserDelegate {
+    struct Entry {
+        let tag: String
+        let notes: String?
+    }
+
+    static func parse(_ data: Data) -> [Entry] {
+        let delegate = ReleaseAtomParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        _ = parser.parse()
+        return delegate.entries
+    }
+
+    private var entries: [Entry] = []
+    private var inEntry = false
+    private var currentElement = ""
+    private var currentID = ""
+    private var currentLink = ""
+    private var currentContent = ""
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?,
+                attributes attributeDict: [String: String]) {
+        currentElement = elementName
+        if elementName == "entry" {
+            inEntry = true
+            currentID = ""
+            currentLink = ""
+            currentContent = ""
+        } else if inEntry, elementName == "link",
+                  let href = attributeDict["href"] {
+            currentLink = href
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard inEntry else { return }
+        switch currentElement {
+        case "id": currentID += string
+        case "content": currentContent += string
+        default: break
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String,
+                namespaceURI: String?, qualifiedName qName: String?) {
+        if elementName == "entry" {
+            inEntry = false
+            let tag = currentLink.split(separator: "/").last.map(String.init)
+                ?? currentID.split(separator: "/").last.map(String.init)
+                ?? ""
+            if !tag.isEmpty {
+                entries.append(Entry(tag: tag, notes: plainText(currentContent)))
+            }
+        }
+        currentElement = ""
+    }
+
+    /// 发布说明在 atom 里是转义过的 HTML，去标签留纯文本。
+    private func plainText(_ html: String) -> String? {
+        var text = html
+            .replacingOccurrences(of: "<br>", with: "\n")
+            .replacingOccurrences(of: "</p>", with: "\n")
+            .replacingOccurrences(of: "</li>", with: "\n")
+        if let regex = try? NSRegularExpression(pattern: "<[^>]+>") {
+            text = regex.stringByReplacingMatches(
+                in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
