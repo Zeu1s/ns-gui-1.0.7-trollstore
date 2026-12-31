@@ -539,10 +539,11 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         })
         alert.addAction(UIAlertAction(title: "配额与存储", style: .default) { [weak self] _ in self?.showQuotas() })
         alert.addAction(UIAlertAction(title: "填写 API Key", style: .default) { [weak self] _ in self?.editAPIKey() })
-        alert.addAction(UIAlertAction(title: "打开网页版", style: .default) { [weak self] _ in
-            if let url = URL(string: "https://seek.li") {
-                self?.navigationController?.pushViewController(NodeSeekWebViewController(url: url), animated: true)
-            }
+        alert.addAction(UIAlertAction(title: "邮箱地址转移（网页版）", style: .default) { [weak self] _ in
+            self?.openSeekWebPage("https://seek.li/manage/transfers", title: "邮箱地址转移")
+        })
+        alert.addAction(UIAlertAction(title: "网页版邮箱管理", style: .default) { [weak self] _ in
+            self?.openSeekWebPage("https://seek.li", title: "seek.li 网页版")
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         if let popover = alert.popoverPresentationController {
@@ -662,6 +663,104 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         alert.addAction(UIAlertAction(title: "好", style: .default))
         present(alert, animated: true)
     }
+
+    /// 转移/管理走 App 内嵌网页版：与 App 共用默认网站数据存储，
+    /// seek.li 登录一次后 cookie 持久保存，之后打开保持登录。
+    private func openSeekWebPage(_ urlText: String, title: String) {
+        guard let url = URL(string: urlText) else { return }
+        navigationController?.pushViewController(
+            SeekMailWebViewController(url: url, pageTitle: title), animated: true)
+    }
+}
+
+
+// MARK: - seek.li 网页版（转移/管理）
+
+/// 内嵌打开 seek.li 网页版完成地址转移等 API 未开放的操作。
+/// 基类已处理 target=_blank 新窗口与 JS alert/confirm/prompt；
+/// 这里补标题、网页内返回/关闭、加载失败重试。
+final class SeekMailWebViewController: NodeSeekWebViewController {
+    private let retryLabel = UILabel()
+    private let retryButton = UIButton(type: .system)
+    private lazy var retryStack: UIStackView = {
+        retryLabel.font = .preferredFont(forTextStyle: .body)
+        retryLabel.textColor = .secondaryLabel
+        retryLabel.numberOfLines = 0
+        retryLabel.textAlignment = .center
+        retryButton.setTitle("重新加载", for: .normal)
+        retryButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
+        retryButton.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
+        let stack = UIStackView(arrangedSubviews: [retryLabel, retryButton])
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.isHidden = true
+        return stack
+    }()
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        webView.allowsBackForwardNavigationGestures = true
+        navigationItem.leftBarButtonItems = [
+            UIBarButtonItem(image: UIImage(systemName: "chevron.backward"),
+                            style: .plain, target: self, action: #selector(backTapped)),
+            UIBarButtonItem(image: UIImage(systemName: "xmark"),
+                            style: .plain, target: self, action: #selector(closeTapped))
+        ]
+        view.addSubview(retryStack)
+        NSLayoutConstraint.activate([
+            retryStack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            retryStack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            retryStack.leadingAnchor.constraint(
+                greaterThanOrEqualTo: view.leadingAnchor, constant: 32),
+            retryStack.trailingAnchor.constraint(
+                lessThanOrEqualTo: view.trailingAnchor, constant: -32)
+        ])
+    }
+
+    @objc private func backTapped() {
+        if webView.canGoBack {
+            webView.goBack()
+        } else {
+            navigationController?.popViewController(animated: true)
+        }
+    }
+
+    @objc private func closeTapped() {
+        navigationController?.popViewController(animated: true)
+    }
+
+    @objc private func retryTapped() {
+        retryStack.isHidden = true
+        reloadCurrentPage()
+    }
+
+    override func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        super.webView(webView, didFinish: navigation)
+        retryStack.isHidden = true
+    }
+
+    override func webView(_ webView: WKWebView,
+                          didFail navigation: WKNavigation!, withError error: Error) {
+        super.webView(webView, didFail: navigation, withError: error)
+        showRetry(error)
+    }
+
+    override func webView(_ webView: WKWebView,
+                          didFailProvisionalNavigation navigation: WKNavigation!,
+                          withError error: Error) {
+        super.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
+        showRetry(error)
+    }
+
+    private func showRetry(_ error: Error) {
+        // 主动取消（-999，如快速返回/重定向中断）不算加载失败。
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        retryLabel.text = "页面加载失败\n\(error.localizedDescription)"
+        retryStack.isHidden = false
+        view.bringSubviewToFront(retryStack)
+    }
 }
 
 
@@ -715,14 +814,14 @@ final class SeekMailMailboxSettingsViewController: UITableViewController {
 
     override func tableView(_ tableView: UITableView,
                             titleForHeaderInSection section: Int) -> String? {
-        section < Self.groups.count ? Self.groups[section].title : "修改与转让"
+        section < Self.groups.count ? Self.groups[section].title : "修改与转移"
     }
 
     override func tableView(_ tableView: UITableView,
                             titleForFooterInSection section: Int) -> String? {
         guard section == Self.groups.count else { return nil }
         let base = "官方公开 API 没有提供转发、别名、置顶、锁定、勿扰、通知等设置的修改接口，"
-            + "也没有邮箱地址转让接口，以上为只读展示；修改和转让请在网页版完成。"
+            + "也没有邮箱地址转移接口，以上为只读展示；修改和转移在下方网页版入口完成。"
         return loadError.map { "详情刷新失败（\($0)），以下为列表缓存。\n" + base } ?? base
     }
 
@@ -742,7 +841,7 @@ final class SeekMailMailboxSettingsViewController: UITableViewController {
             cell.selectionStyle = .none
         } else {
             cell.textLabel?.text = indexPath.row == 0
-                ? "邮箱地址转让（网页版）" : "打开网页版邮箱管理"
+                ? "邮箱地址转移（网页版）" : "网页版邮箱管理"
             cell.accessoryType = .disclosureIndicator
         }
         return cell
@@ -761,9 +860,10 @@ final class SeekMailMailboxSettingsViewController: UITableViewController {
         guard indexPath.section == Self.groups.count else { return }
         let urlText = indexPath.row == 0
             ? "https://seek.li/manage/transfers" : "https://seek.li"
+        let pageTitle = indexPath.row == 0 ? "邮箱地址转移" : "seek.li 网页版"
         guard let url = URL(string: urlText) else { return }
         navigationController?.pushViewController(
-            NodeSeekWebViewController(url: url), animated: true)
+            SeekMailWebViewController(url: url, pageTitle: pageTitle), animated: true)
     }
 }
 
