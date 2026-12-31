@@ -6,8 +6,7 @@
 //  端点依据：官方规范 https://seek.li/api/openapi.json（SeekTop 2026-11-16 读取记录，
 //  ccwan-mamoon/seektop docs/seekli-native-mail.md）+ mailhub-oss / Anode 公开实现交叉验证，
 //  并于 2026-12-30 无凭据探测确认路径存在性（401=存在，404 SPA=不存在）。
-//  已确认：GET/POST /mailboxes、POST /mailboxes/check?address=、GET/DELETE /mailboxes/{id}、
-//  PUT /mailboxes/{id}/settings、GET /mails?folder=&mailbox_id=&search=&limit=&offset=、
+//  已确认：GET/POST /mailboxes、POST /mailboxes/check?address=、GET/DELETE /mailboxes/{id}、GET /mails?folder=&mailbox_id=&search=&limit=&offset=、
 //  GET /mails/unread、GET /mails/counts、GET/DELETE /mails/{id}、GET /mails/{id}/raw、
 //  PUT /mails/{id}/read、PUT /mails/{id}/flag、PUT /mails/{id}/folder、
 //  POST /mails/{id}/tags、DELETE /mails/{id}/tags/{tagId}、POST /send、
@@ -15,8 +14,13 @@
 //  GET/POST /tags、PUT/DELETE /tags/{id}、GET/POST /contacts、PUT/DELETE /contacts/{id}、
 //  GET /storage、GET /quotas、GET /mailbox-release-holds、POST /mailbox-release-holds/{id}/restore。
 //  不存在（勿再猜）：/mails/send、/mails/{id}/star、/mails/{id}/move、/mailboxes/{id}/forwarding。
+//  2026-12-31 复探：邮箱设置无任何写端点（PUT/PATCH/POST /mailboxes/{id}/settings、
+//  PUT/PATCH /mailboxes/{id}、forward/forwarding/config/alias/pin/lock 全 404，已知端点无凭据回 401）；
+//  转让同样无 OpenAPI 端点（/transfers、/mailbox-transfers、/mailboxes/{id}/transfer 全 404，
+//  SeekTop 文档亦明言公开 API 未提供共享/转让）。转发/别名/置顶/锁定/勿扰/通知/转让只能走网页版
+//  （转让页 https://seek.li/manage/transfers），App 内只读展示中文标签并放入口，不假装可改。
 //  发信 to/cc/bcc 为逗号分隔字符串（官方写信模块实证，数组会被拒）。
-//  详情响应 data.mail（同层 tags）。公开 API 无共享/转让/分租/锁定、发送附件引用、定时发信。
+//  详情响应 data.mail（同层 tags）。公开 API 无共享/转让/分租/锁定/设置写入、发送附件引用、定时发信。
 //
 
 import UIKit
@@ -280,6 +284,42 @@ enum SeekMailField {
             }
         }
         return nil
+    }
+
+    /// 字典转中文标签行，替代原始 JSON 弹窗
+    static func labeledLines(_ dict: [String: Any]) -> String {
+        if dict.isEmpty { return "暂无数据" }
+        return dict.keys.sorted().map { key in
+            "\(label(for: key))：\(displayValue(dict[key]))"
+        }.joined(separator: "\n")
+    }
+
+    static func label(for key: String) -> String {
+        let labels: [String: String] = [
+            "address": "邮箱地址", "alias": "别名", "archiveCount": "已归档邮件",
+            "archiveLimit": "归档上限", "clientAccessAdmin": "客户端管理权限",
+            "clientAccessUser": "客户端使用权限", "createdAt": "创建时间",
+            "domainId": "域名编号", "doNotDisturb": "勿扰模式",
+            "forwardDeleteDays": "转发后删除天数", "forwardKeepCopy": "转发保留副本",
+            "forwardTo": "转发到", "id": "邮箱编号", "isLocked": "已锁定",
+            "isPinned": "已置顶", "isReserved": "已保留",
+            "notifyBrowser": "浏览器通知", "notifyTelegram": "Telegram 通知",
+            "ownerId": "所有者编号", "sendDisabled": "禁止发信",
+            "sortOrder": "排序", "status": "状态"
+        ]
+        return labels[key] ?? key
+    }
+
+    static func displayValue(_ value: Any?) -> String {
+        switch value {
+        case nil, is NSNull: return "未设置"
+        case let bool as Bool: return bool ? "开" : "关"
+        case let number as NSNumber: return number.stringValue
+        case let text as String: return text.isEmpty ? "未设置" : text
+        case let list as [Any]: return list.map { displayValue($0) }.joined(separator: "、")
+        case let dict as [String: Any]: return labeledLines(dict)
+        default: return "\(value!)"
+        }
     }
 
     static func prettyJSON(_ value: Any) -> String {
@@ -572,8 +612,8 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         present(alert, animated: true)
     }
 
-    /// 邮箱详情（GET /mailboxes/{id}）。设置写入 PUT /mailboxes/{id}/settings 字段未公开，
-    /// 转发等设置请在网页版改，这里不做假入口。
+    /// 邮箱详情与设置：官方 OpenAPI 无设置写端点与转让端点（见文件头复探记录），
+    /// 详情只读中文展示，修改与转让放入口跳网页版对应页。
     private func mailboxSettings() {
         guard let box = mailboxes.first(where: {
             SeekMailField.int($0, ["id"]) == selectedMailboxID
@@ -581,15 +621,8 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
             showMessage("暂无邮箱")
             return
         }
-        Task { @MainActor in
-            do {
-                let detail = try await SeekMailClient.shared.mailboxDetail(id: id)
-                showMessage(SeekMailField.prettyJSON(detail)
-                    + "\n\n转发等设置字段未公开，请在网页版修改。")
-            } catch {
-                showMessage("查询失败：\(error.localizedDescription)")
-            }
-        }
+        navigationController?.pushViewController(
+            SeekMailMailboxSettingsViewController(mailboxID: id, fallback: box), animated: true)
     }
 
     private func showQuotas() {
@@ -597,7 +630,7 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
             do {
                 let quotas = try await SeekMailClient.shared.quotas()
                 let storage = try await SeekMailClient.shared.storage()
-                showMessage("配额\n\(SeekMailField.prettyJSON(quotas))\n\n存储\n\(SeekMailField.prettyJSON(storage))")
+                showMessage("配额\n\(SeekMailField.labeledLines(quotas))\n\n存储\n\(SeekMailField.labeledLines(storage))")
             } catch {
                 showMessage("查询失败：\(error.localizedDescription)")
             }
@@ -628,6 +661,109 @@ final class SeekMailViewController: UITableViewController, UISearchResultsUpdati
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "好", style: .default))
         present(alert, animated: true)
+    }
+}
+
+
+// MARK: - 邮箱详情与设置（只读展示 + 网页版入口）
+
+final class SeekMailMailboxSettingsViewController: UITableViewController {
+    private let mailboxID: Int
+    private var detail: [String: Any]
+    private var loadError: String?
+
+    private static let groups: [(title: String, keys: [String])] = [
+        ("基本信息", ["address", "alias", "status", "createdAt", "id", "ownerId", "domainId"]),
+        ("转发", ["forwardTo", "forwardKeepCopy", "forwardDeleteDays"]),
+        ("通知与勿扰", ["doNotDisturb", "notifyTelegram", "notifyBrowser"]),
+        ("状态与权限", ["isPinned", "isLocked", "isReserved", "sendDisabled",
+                        "clientAccessAdmin", "clientAccessUser", "sortOrder"]),
+        ("归档", ["archiveCount", "archiveLimit"])
+    ]
+
+    init(mailboxID: Int, fallback: [String: Any]) {
+        self.mailboxID = mailboxID
+        self.detail = fallback
+        super.init(style: .insetGrouped)
+        title = "邮箱详情与设置"
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        reload()
+    }
+
+    private func reload() {
+        Task { @MainActor in
+            do {
+                detail = try await SeekMailClient.shared.mailboxDetail(id: mailboxID)
+                loadError = nil
+            } catch {
+                loadError = error.localizedDescription
+            }
+            tableView.reloadData()
+        }
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int {
+        Self.groups.count + 1
+    }
+
+    override func tableView(_ tableView: UITableView,
+                            titleForHeaderInSection section: Int) -> String? {
+        section < Self.groups.count ? Self.groups[section].title : "修改与转让"
+    }
+
+    override func tableView(_ tableView: UITableView,
+                            titleForFooterInSection section: Int) -> String? {
+        guard section == Self.groups.count else { return nil }
+        let base = "官方公开 API 没有提供转发、别名、置顶、锁定、勿扰、通知等设置的修改接口，"
+            + "也没有邮箱地址转让接口，以上为只读展示；修改和转让请在网页版完成。"
+        return loadError.map { "详情刷新失败（\($0)），以下为列表缓存。\n" + base } ?? base
+    }
+
+    override func tableView(_ tableView: UITableView,
+                            numberOfRowsInSection section: Int) -> Int {
+        section < Self.groups.count ? Self.groups[section].keys.count : 2
+    }
+
+    override func tableView(_ tableView: UITableView,
+                            cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = UITableViewCell(style: .value1, reuseIdentifier: nil)
+        if indexPath.section < Self.groups.count {
+            let key = Self.groups[indexPath.section].keys[indexPath.row]
+            cell.textLabel?.text = SeekMailField.label(for: key)
+            cell.detailTextLabel?.text = key == "status"
+                ? statusText(detail[key]) : SeekMailField.displayValue(detail[key])
+            cell.selectionStyle = .none
+        } else {
+            cell.textLabel?.text = indexPath.row == 0
+                ? "邮箱地址转让（网页版）" : "打开网页版邮箱管理"
+            cell.accessoryType = .disclosureIndicator
+        }
+        return cell
+    }
+
+    private func statusText(_ value: Any?) -> String {
+        switch (value as? NSNumber)?.intValue {
+        case 1: return "正常"
+        case 0: return "已停用"
+        default: return SeekMailField.displayValue(value)
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard indexPath.section == Self.groups.count else { return }
+        let urlText = indexPath.row == 0
+            ? "https://seek.li/manage/transfers" : "https://seek.li"
+        guard let url = URL(string: urlText) else { return }
+        navigationController?.pushViewController(
+            NodeSeekWebViewController(url: url), animated: true)
     }
 }
 

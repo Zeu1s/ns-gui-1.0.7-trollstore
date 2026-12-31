@@ -145,17 +145,7 @@ final class PostListSideMenuViewController: UIViewController {
         return button
     }()
 
-    private let recentVisitedButton: UIButton = {
-        let button = PostListSideMenuViewController.makeMenuButton(title: "最近浏览", systemImageName: "clock.arrow.circlepath")
-        button.accessibilityIdentifier = "post-list-side-menu-recent-visited-button"
-        return button
-    }()
 
-    private let searchButton: UIButton = {
-        let button = PostListSideMenuViewController.makeMenuButton(title: "搜一搜", systemImageName: "magnifyingglass")
-        button.accessibilityIdentifier = "post-list-side-menu-search-button"
-        return button
-    }()
 
     private let newDiscussionButton: UIButton = {
         let button = PostListSideMenuViewController.makeMenuButton(title: "发帖", systemImageName: "square.and.pencil")
@@ -341,8 +331,6 @@ final class PostListSideMenuViewController: UIViewController {
         newDiscussionButton.addTarget(self, action: #selector(newDiscussionButtonTapped), for: .touchUpInside)
         checkInButton.addTarget(self, action: #selector(checkInButtonTapped), for: .touchUpInside)
         lotteryButton.addTarget(self, action: #selector(lotteryButtonTapped), for: .touchUpInside)
-        recentVisitedButton.addTarget(self, action: #selector(recentVisitedButtonTapped), for: .touchUpInside)
-        searchButton.addTarget(self, action: #selector(searchButtonTapped), for: .touchUpInside)
         postsEntryButton.addTarget(self, action: #selector(postsEntryButtonTapped), for: .touchUpInside)
         commentsEntryButton.addTarget(self, action: #selector(commentsEntryButtonTapped), for: .touchUpInside)
         favoritesEntryButton.addTarget(self, action: #selector(favoritesEntryButtonTapped), for: .touchUpInside)
@@ -361,8 +349,6 @@ final class PostListSideMenuViewController: UIViewController {
         menuStackView.addArrangedSubview(newDiscussionButton)
         menuStackView.addArrangedSubview(checkInButton)
         menuStackView.addArrangedSubview(lotteryButton)
-        menuStackView.addArrangedSubview(searchButton)
-        menuStackView.addArrangedSubview(recentVisitedButton)
         menuStackView.addArrangedSubview(featurePackButton)
         menuStackView.addArrangedSubview(settingsButton)
 
@@ -428,8 +414,6 @@ final class PostListSideMenuViewController: UIViewController {
             newDiscussionButton.heightAnchor.constraint(equalToConstant: 48),
             checkInButton.heightAnchor.constraint(equalToConstant: 48),
             lotteryButton.heightAnchor.constraint(equalToConstant: 48),
-            searchButton.heightAnchor.constraint(equalToConstant: 48),
-            recentVisitedButton.heightAnchor.constraint(equalToConstant: 48),
             featurePackButton.heightAnchor.constraint(equalToConstant: 48),
             settingsButton.heightAnchor.constraint(equalToConstant: 48)
         ])
