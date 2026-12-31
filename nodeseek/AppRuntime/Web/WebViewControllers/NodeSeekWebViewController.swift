@@ -8,7 +8,7 @@
 import UIKit
 import WebKit
 
-final class NodeSeekWebViewController: BaseWebViewController {
+class NodeSeekWebViewController: BaseWebViewController {
     override var usesCustomUserAgent: Bool {
         false
     }
